@@ -12,15 +12,36 @@ function percent(value: unknown) {
   return typeof used === 'number' && Number.isFinite(used) ? Math.round(Math.max(0, Math.min(100, used))) : null
 }
 
-function Gauge({ name, quota, expanded, language }: {
-  name: string; quota: Quota[keyof Quota]; expanded: boolean; language: Language
+function formatReset(value: unknown, language: Language): string | undefined {
+  const data = value as Record<string, unknown> | undefined
+  const raw = data?.resets_at ?? data?.reset_at ?? data?.reset_time
+  if (typeof raw !== 'string' && typeof raw !== 'number') return undefined
+  const date = typeof raw === 'number' ? new Date(raw > 1e12 ? raw : raw * 1000) : new Date(raw)
+  if (Number.isNaN(date.getTime())) return undefined
+  const formatted = date.toLocaleString(language === 'zh' ? 'zh-CN' : 'en-US', {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+  })
+  return (language === 'zh' ? '重置时间：' : 'Resets: ') + formatted
+}
+
+function shortGroupLabel(base: string, groupName: string): string {
+  const lower = groupName.toLowerCase()
+  if (lower.includes('gemini')) return base + ' · Gemini'
+  if (lower.includes('claude') || lower.includes('gpt')) return base + ' · Claude/GPT'
+  return base + ' · ' + groupName
+}
+
+function GaugeRow({ name, limits, expanded, language, emptyHint }: {
+  name: string; limits: Record<string, unknown>; expanded: boolean; language: Language; emptyHint?: string
 }) {
-  const limits = (quota?.rate_limits ?? quota ?? {}) as Record<string, unknown>
-  const five = percent(limits.five_hour ?? limits.primary ?? limits.session ?? limits)
-  const week = percent(limits.seven_day ?? limits.secondary ?? limits.weekly)
+  const fiveRaw = limits.five_hour ?? limits.primary ?? limits.session ?? limits
+  const weekRaw = limits.seven_day ?? limits.secondary ?? limits.weekly
+  const five = percent(fiveRaw)
+  const week = percent(weekRaw)
   if (!expanded && five === null && week === null) return null
   const values = [five, week]
-  return <div className="gauge">
+  const hints = [formatReset(fiveRaw, language), formatReset(weekRaw, language)]
+  return <div className="gauge" title={five === null && week === null ? emptyHint : undefined}>
     <svg width="46" height="46" viewBox="0 0 48 48" aria-hidden="true" fill="none" strokeWidth="5">
       {values.map((value, i) => {
         const d = i ? 'M43 27 A19 19 0 0 1 5 27' : 'M5 21 A19 19 0 0 1 43 21'
@@ -33,11 +54,32 @@ function Gauge({ name, quota, expanded, language }: {
     </svg>
     <div><strong>{name}</strong>
       <div className="file-list">{values.map((v, i) => <small key={i} className="metric"
+        title={hints[i] || emptyHint}
         style={{ color: i ? 'var(--success)' : 'var(--accent)' }}>
         {i ? language === 'zh' ? '本周' : 'Week' : '5h'} {v === null ? '—' : v + '%'}
       </small>)}</div>
     </div>
   </div>
+}
+
+function Gauge({ name, quota, expanded, language, emptyHint }: {
+  name: string; quota: Quota[keyof Quota]; expanded: boolean; language: Language; emptyHint?: string
+}) {
+  const limits = (quota?.rate_limits ?? quota ?? {}) as Record<string, unknown>
+  const groups = Array.isArray(limits.groups) ? (limits.groups as Array<Record<string, unknown>>) : []
+  if (groups.length > 1) {
+    return <>
+      {groups.map((group, idx) => <GaugeRow
+        key={String(group.name ?? idx)}
+        name={shortGroupLabel(name, String(group.name ?? idx + 1))}
+        limits={group}
+        expanded={expanded}
+        language={language}
+        emptyHint={emptyHint}
+      />)}
+    </>
+  }
+  return <GaugeRow name={name} limits={limits} expanded={expanded} language={language} emptyHint={emptyHint} />
 }
 
 export function QuotaPanel({ language }: { language: Language }) {
@@ -56,7 +98,12 @@ export function QuotaPanel({ language }: { language: Language }) {
       .finally(() => { if (active) setLoading(false) })
     return () => { active = false }
   }, [attempt])
-  const names = { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude' }
+  const names = { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude Code' }
+  const hints: Record<keyof Quota, string> = {
+    antigravity: zh ? '需安装并登录 agy CLI（agy usage --json）' : 'Install and sign in to agy CLI',
+    codex: zh ? '自动读取本地 ~/.codex/sessions 额度事件' : 'Reads local ~/.codex/sessions token_count events',
+    claude: zh ? '需安装 Claude Code Hook 或运行 report_usage.py 上报' : 'Reported by Claude Code hook or report_usage.py',
+  }
   return <section>
     <div className="toolbar">
       <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
@@ -67,6 +114,6 @@ export function QuotaPanel({ language }: { language: Language }) {
     </div>
     {failed && <small role="alert">{zh ? '配额不可用' : 'Quota unavailable'}</small>}
     {quota && (Object.keys(names) as (keyof Quota)[]).map(key =>
-      <Gauge key={key} name={names[key]} quota={quota[key]} {...{ expanded, language }} />)}
+      <Gauge key={key} name={names[key]} quota={quota[key]} emptyHint={hints[key]} {...{ expanded, language }} />)}
   </section>
 }

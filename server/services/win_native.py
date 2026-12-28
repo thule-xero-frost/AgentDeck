@@ -44,6 +44,19 @@ def resolve_win_cli(name: str) -> list[str]:
     """Return an argv prefix, or [] if no safe executable is available."""
     if not re.fullmatch(r"[\w-]+", name):
         return []
+    if name == "agy":
+        for var in ("AGENTDECK_AGY_BIN", "CROSSTALK_AGY_BIN", "CHATROOM_AGY_BIN"):
+            if var in os.environ:
+                override = os.environ[var].strip()
+                if not override:
+                    return []
+                p = Path(override)
+                if p.is_file():
+                    return [str(p)]
+                found_override = _which(override)
+                if found_override:
+                    return [found_override]
+                return []
     for suffix in (".exe", "", ".cmd", ".ps1"):
         found = _which(name + suffix)
         if not found:
@@ -74,6 +87,10 @@ def resolve_win_cli(name: str) -> list[str]:
         node = str(local_node) if local_node.is_file() else _which("node.exe")
         if node:
             return [node, str(entry)]
+    if name == "agy" and os.environ.get("LOCALAPPDATA"):
+        exe = Path(os.environ["LOCALAPPDATA"]) / "agy" / "bin" / "agy.exe"
+        if exe.is_file():
+            return [str(exe)]
     if name in _IDES:
         product = {"code": "Microsoft VS Code", "cursor": "Cursor", "antigravity": "Antigravity"}[name]
         for base, folder in (("LOCALAPPDATA", "Programs"), ("ProgramFiles", "")):

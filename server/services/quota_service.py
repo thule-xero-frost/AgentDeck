@@ -138,15 +138,82 @@ def get_codex_quota(session_id: str | None = None, *, root: Path | None = None) 
     return _cached(("codex", root, session_id), lambda: _codex(root, session_id))
 
 
+def _agy_timeout_seconds() -> float:
+    for var in ("AGENTDECK_AGY_TIMEOUT_SECONDS", "CROSSTALK_AGY_TIMEOUT_SECONDS", "CHATROOM_AGY_TIMEOUT_SECONDS"):
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return 18.0
+
+
+def _clamp_pct(value: float) -> float:
+    return round(max(0.0, min(100.0, value)), 1)
+
+
+def _normalize_agy_usage(data: dict) -> dict:
+    """Normalize `agy usage --json` command.data.groups[].buckets[] into five_hour/seven_day + groups."""
+    cmd = data.get("command")
+    payload = cmd.get("data") if isinstance(cmd, dict) else None
+    raw_groups = payload.get("groups") if isinstance(payload, dict) else None
+    if not isinstance(raw_groups, list):
+        return data
+    status = str(data.get("status") or "").upper()
+    if status and status != "SUCCESS":
+        return {}
+    groups: list[dict] = []
+    for item in raw_groups:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip() or "Models"
+        raw_buckets = item.get("buckets")
+        if not isinstance(raw_buckets, list):
+            continue
+        group_entry: dict = {"name": name}
+        for bucket in raw_buckets:
+            if not isinstance(bucket, dict):
+                continue
+            frac = bucket.get("remaining_fraction")
+            if isinstance(frac, bool) or not isinstance(frac, (int, float)):
+                continue
+            rem = _clamp_pct(float(frac) * 100.0)
+            used = _clamp_pct(100.0 - rem)
+            slot: dict = {"used_percentage": used, "remaining_percentage": rem}
+            reset = bucket.get("reset_time")
+            if isinstance(reset, str) and reset.strip():
+                slot["resets_at"] = reset.strip()
+            win = str(bucket.get("window") or "").strip().lower()
+            if win in ("5h", "five_hour", "5hr"):
+                group_entry["five_hour"] = slot
+            elif win in ("weekly", "7d", "week", "seven_day"):
+                group_entry["seven_day"] = slot
+        if "five_hour" in group_entry or "seven_day" in group_entry:
+            groups.append(group_entry)
+    if not groups:
+        return {}
+    normalized: dict = {"groups": groups}
+    primary = groups[0]
+    if "five_hour" in primary:
+        normalized["five_hour"] = primary["five_hour"]
+    if "seven_day" in primary:
+        normalized["seven_day"] = primary["seven_day"]
+    return normalized
+
+
 def _agy_usage() -> dict:
     cmd = resolve_win_cli("agy")
     if not cmd:
         return {}
     try:
         proc = subprocess.run([*cmd, "usage", "--json"], **subprocess_options(cmd),
-                              capture_output=True, encoding="utf-8", errors="replace", timeout=8)
+                              capture_output=True, encoding="utf-8", errors="replace",
+                              timeout=_agy_timeout_seconds())
         data = json.loads(proc.stdout) if proc.returncode == 0 else {}
-        return data if isinstance(data, dict) else {}
+        return _normalize_agy_usage(data) if isinstance(data, dict) else {}
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {}
 
@@ -287,6 +354,30 @@ def _quota_fields(payload: dict) -> dict:
             except ValueError:
                 continue
             result[name] = value
+    # Also accept bucket-style payloads (e.g. from hooks/claude/report_usage.py)
+    buckets = payload.get("buckets")
+    if isinstance(buckets, list):
+        limits = result.setdefault("rate_limits", {})
+        if isinstance(limits, dict):
+            for bucket in buckets:
+                if not isinstance(bucket, dict):
+                    continue
+                win = str(bucket.get("window") or "").strip().lower()
+                used = bucket.get("used_pct", bucket.get("used_percentage"))
+                if isinstance(used, bool) or not isinstance(used, (int, float)):
+                    continue
+                entry: dict = {"used_percentage": _clamp_pct(float(used))}
+                reset = bucket.get("reset_time") or bucket.get("resets_at")
+                if isinstance(reset, str):
+                    try:
+                        db.parse_iso(reset)
+                        entry["resets_at"] = reset
+                    except ValueError:
+                        pass
+                if win in ("5h", "five_hour", "5hr"):
+                    limits.setdefault("five_hour", entry)
+                elif win in ("weekly", "7d", "week", "seven_day"):
+                    limits.setdefault("seven_day", entry)
     return result
 
 

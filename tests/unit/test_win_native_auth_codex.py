@@ -541,6 +541,57 @@ def test_agy_usage_and_transcript(tmp_path, monkeypatch):
     assert run.call_count == 2
 
 
+def test_agy_usage_official_groups_and_claude_buckets(core, tmp_path, monkeypatch):
+    official_json = json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.586, "reset_time": "2027-01-04T04:04:06Z"},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.727, "reset_time": "2026-12-28T21:44:47Z"},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0},
+                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.9},
+                        ],
+                    },
+                ]
+            },
+        },
+    })
+    monkeypatch.setattr(quota, "resolve_win_cli", lambda name: ["agy.exe"])
+    monkeypatch.setattr(
+        quota.subprocess,
+        "run",
+        Mock(return_value=SimpleNamespace(returncode=0, stdout=official_json)),
+    )
+    res = quota.get_agy_quota(root=tmp_path)
+    rl = res["rate_limits"]
+    assert rl["five_hour"] == {"used_percentage": 27.3, "remaining_percentage": 72.7, "resets_at": "2026-12-28T21:44:47Z"}
+    assert rl["seven_day"] == {"used_percentage": 41.4, "remaining_percentage": 58.6, "resets_at": "2027-01-04T04:04:06Z"}
+    assert len(rl["groups"]) == 2
+    assert rl["groups"][1]["name"] == "Claude and GPT models"
+    assert rl["groups"][1]["five_hour"]["used_percentage"] == 10.0
+
+    # Claude bucket-style payload normalization (report_usage.py format)
+    stored = quota.store_claude_quota({
+        "buckets": [
+            {"window": "5h", "used_pct": 18.5, "reset_time": "2026-12-29T05:00:00Z"},
+            {"window": "weekly", "used_pct": 42.0, "reset_time": "2027-01-04T00:00:00Z"},
+        ]
+    })
+    assert stored["rate_limits"]["five_hour"]["used_percentage"] == 18.5
+    assert stored["rate_limits"]["seven_day"]["used_percentage"] == 42.0
+    assert quota.get_claude_quota()["rate_limits"]["five_hour"]["used_percentage"] == 18.5
+
+
 @WINDOWS
 def test_ntfs_junction_refused(tmp_path, monkeypatch):
     root = tmp_path / "sessions"
