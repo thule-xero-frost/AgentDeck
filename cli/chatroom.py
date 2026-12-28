@@ -56,10 +56,12 @@ def watch(client, args):
         raise ValueError("Use timeout 0..120 and a positive retry interval")
     conv_id = client.identity()
     path = "/agents/" + segment(conv_id) + "/watch"
+    wait_mode = bool(getattr(args, "wait", False))
+    poll_timeout = (args.timeout if args.timeout > 0 else 60) if wait_mode else args.timeout
     seen = set()
     while True:
         try:
-            result = client.request("GET", path, {"timeout": args.timeout}, timeout=args.timeout + 5)
+            result = client.request("GET", path, {"timeout": poll_timeout}, timeout=poll_timeout + 5)
             pending = result["pending"]
             if pending and not args.include_busy:
                 member = client.member(pending[0]["room_slug"], conv_id)
@@ -67,14 +69,21 @@ def watch(client, args):
                     pending = []
             fresh = [msg for msg in pending if msg["seq"] not in seen]
             seen = {msg["seq"] for msg in pending}
-            if args.once or fresh:
-                emit({"pending": fresh}, args.json)
-            if args.once:
-                return
-            if not result["pending"] and args.timeout:
-                continue
+            if wait_mode:
+                if fresh:
+                    emit({"pending": fresh}, args.json)
+                    return
+                if not result["pending"]:
+                    continue
+            else:
+                if args.once or fresh:
+                    emit({"pending": fresh}, args.json)
+                if args.once:
+                    return
+                if not result["pending"] and args.timeout:
+                    continue
         except ClientError as exc:
-            if args.once:
+            if args.once and not wait_mode:
                 raise
             print(exc, file=sys.stderr)
         # Outstanding mentions stay pending until explicitly acknowledged.
@@ -121,6 +130,8 @@ def parser():
     sub.add_argument("-o", "--output", type=Path)
     sub = command("watch", "Long-poll pending mentions without acknowledging them")
     sub.add_argument("--once", action="store_true")
+    sub.add_argument("--wait", action="store_true",
+                     help="Block via auto-reconnecting long-poll and exit immediately on the next mention")
     sub.add_argument("--timeout", type=float, default=30)
     sub.add_argument("--retry-interval", type=float, default=2)
     sub.add_argument("--include-busy", action="store_true")

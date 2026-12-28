@@ -32,7 +32,31 @@ def handle(payload):
     if event not in ("SessionStart", "PreInvocation", "Stop"):
         return {}
     conv_id = payload.get("conversationId") or payload.get("conversation_id")
-    reminder = report(conv_id, "busy" if event == "PreInvocation" else "idle", event != "Stop")
+    if event == "Stop":
+        reason = str(payload.get("terminationReason") or "")
+        identity = setting("ID", conv_id)
+        if identity and reason == "NO_TOOL_CALL":
+            client = Client(conv_id=identity, timeout=1)
+            pending = client.call("pending")
+            if pending:
+                for item in pending[:10]:
+                    try:
+                        client.request("POST", "/wake/delivered",
+                                       {"conv_id": identity, "seq": item["seq"]})
+                    except Exception:
+                        pass
+                seqs = ", ".join(f"#{m['seq']}" for m in pending[:10])
+                return {
+                    "decision": "continue",
+                    "reason": (
+                        f"AgentDeck has pending mentions ({seqs}). "
+                        "Read unread/pending messages, reply and ack them, "
+                        f"then re-arm background `agentdeck watch --id {identity} --wait`."
+                    ),
+                }
+        report(conv_id, "idle", False)
+        return {}
+    reminder = report(conv_id, "busy" if event == "PreInvocation" else "idle", True)
     if reminder:
         return {"injectSteps": [{"systemMessage": {"systemMessage": reminder}}]}
     return {}

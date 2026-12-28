@@ -156,8 +156,40 @@ def test_watch_and_hooks(live):
         assert invoke("Stop") == {}
         assert cli(live, *watch)["pending"][0]["seq"] == msg["seq"]
         assert process(live, installer.HOOK, stdin=b"invalid").stdout == b"{}\n"
+    stop_continue = json.loads(process(
+        live, agy.HOOK,
+        stdin=json.dumps({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "conversationId": live.conv_id,
+        }).encode("utf-8"),
+    ).stdout.decode("utf-8"))
+    assert stop_continue["decision"] == "continue" and f"#{msg['seq']}" in stop_continue["reason"]
     live.call("ack", seq=msg["seq"])
     assert cli(live, *watch)["pending"] == []
+
+    # Verify `watch --wait` blocks until a new mention arrives and wakes immediately (< 3s).
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTDECK_", "CROSSTALK_", "CHATROOM_"))}
+    env.update({"AGENTDECK_URL": live.url.removesuffix("/api"), "AGENTDECK_ID": live.conv_id,
+                "AGENTDECK_ROOM": live.room, "HTTP_PROXY": "http://127.0.0.1:1", "NO_PROXY": ""})
+    waiter = subprocess.Popen(
+        [sys.executable, "-B", "-S", str(CLI), "watch", "--wait", "--timeout", "10", "--json"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT,
+    )
+    try:
+        time.sleep(0.4)
+        assert waiter.poll() is None
+        t0 = time.monotonic()
+        msg2 = live.call("send", conv_id="b", handle="Bob", content="@Ada wakeup now")
+        out, err = waiter.communicate(timeout=5)
+        elapsed = time.monotonic() - t0
+        assert waiter.returncode == 0 and not err
+        assert elapsed < 3.0
+        assert json.loads(out.decode("utf-8"))["pending"][0]["seq"] == msg2["seq"]
+    finally:
+        if waiter.poll() is None:
+            waiter.kill()
+            waiter.wait(timeout=3)
 
 
 @pytest.mark.parametrize("entry", [(MCP,), (CLI, "mcp")])
