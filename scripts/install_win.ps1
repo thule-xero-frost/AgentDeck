@@ -154,7 +154,7 @@ if ($AutoStart) {
 }
 
 Write-Host ""
-Write-Host "Setup complete! Restart open terminals to pick up `agentdeck` (and `chatroom`) on PATH."
+Write-Host "Setup complete! Restart open terminals to pick up 'agentdeck' (and 'chatroom') on PATH."
 Write-Host "  Start with Tray + Edge App Window :  agentdeck tray   (or double-click start-agentdeck.bat)"
 Write-Host "  Start foreground server           :  agentdeck serve  (http://localhost:42917)"
 Write-Host "  Start native MCP stdio server     :  agentdeck mcp"
