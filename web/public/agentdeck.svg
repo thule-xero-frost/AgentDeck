@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="AgentDeck">
+  <defs>
+    <linearGradient id="ad-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f2342"/>
+      <stop offset="100%" stop-color="#173866"/>
+    </linearGradient>
+    <linearGradient id="ad-deck" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#79deff"/>
+      <stop offset="100%" stop-color="#92a5ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="8" fill="url(#ad-bg)"/>
+  <path fill="url(#ad-deck)" opacity="0.32" d="M6 21.5L16 26.5L26 21.5L16 16.5Z"/>
+  <path fill="url(#ad-deck)" opacity="0.6" d="M6 16.5L16 21.5L26 16.5L16 11.5Z"/>
+  <path fill="url(#ad-deck)" d="M6 11.5L16 16.5L26 11.5L16 6.5Z"/>
+  <circle cx="11.5" cy="11.5" r="1.7" fill="#0f2342"/>
+  <circle cx="16" cy="11.5" r="1.7" fill="#82e3b7"/>
+  <circle cx="20.5" cy="11.5" r="1.7" fill="#ffffff"/>
+</svg>

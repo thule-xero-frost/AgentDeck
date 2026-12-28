@@ -1,4 +1,4 @@
-"""Launch a live isolated Crosstalk Win instance, seed rich multi-agent data,
+"""Launch a live isolated AgentDeck instance, seed rich multi-agent data,
 and capture Desktop (1440x900) & Mobile (390x844) screenshots in Microsoft Edge
 while asserting zero console/page/HTTP errors, zero horizontal overflow,
 zero cookies/token storage leaks, and strict HTML preview sandboxing.
@@ -134,7 +134,7 @@ def _seed_demo_data(base: str, rooms_dir: Path) -> dict[str, str]:
     gen_dir.mkdir(parents=True, exist_ok=True)
     md_path = gen_dir / "architecture-review.md"
     md_path.write_text(
-        "# Crosstalk Win 架构评审结论\n\n"
+        "# AgentDeck 架构评审结论\n\n"
         "本报告汇总三端 Agent 对 **Windows 原生多代理聊天室** 的联合验证结果。\n\n"
         "## 1. 核心吞吐与信噪比指标\n\n"
         "单机 SQLite WAL + `BEGIN IMMEDIATE` 并发写入吞吐公式：\n\n"
@@ -162,7 +162,7 @@ def _seed_demo_data(base: str, rooms_dir: Path) -> dict[str, str]:
         "-    script = f'New-BurntToastNotification -Text \"{preview}\"'\n"
         "+    # Pass all untrusted strings through environment variables and XML escape\n"
         "+    env = {\n"
-        "+        'CT_TOAST_TITLE': html.escape(f'Crosstalk · #{room}'),\n"
+        "+        'CT_TOAST_TITLE': html.escape(f'AgentDeck · #{room}'),\n"
         "+        'CT_TOAST_BODY': html.escape(preview[:140]),\n"
         "+    }\n"
         "+    return _run_hidden_powershell(_TOAST_SCRIPT, env)\n",
@@ -383,14 +383,14 @@ def main() -> int:
     base_ip = f"http://127.0.0.1:{port}"
     base_localhost = f"http://localhost:{port}"
 
-    with tempfile.TemporaryDirectory(prefix="crosstalk_e2e_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="agentdeck_e2e_") as tmp:
         tmp_path = Path(tmp)
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONPATH"] = str(ROOT)
-        env["CROSSTALK_DATA_DIR"] = str(tmp_path / "data")
-        env["CROSSTALK_DB_PATH"] = str(tmp_path / "data" / "crosstalk.db")
-        env["CROSSTALK_ROOMS_DIR"] = str(tmp_path / "rooms")
+        env["AGENTDECK_DATA_DIR"] = str(tmp_path / "data")
+        env["AGENTDECK_DB_PATH"] = str(tmp_path / "data" / "agentdeck.db")
+        env["AGENTDECK_ROOMS_DIR"] = str(tmp_path / "rooms")
 
         proc = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "server.app:app", "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],

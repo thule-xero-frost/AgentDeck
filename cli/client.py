@@ -12,7 +12,12 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
-DEFAULT_PORT = int(os.getenv("CROSSTALK_PORT") or os.getenv("CHATROOM_PORT") or "42917")
+DEFAULT_PORT = int(
+    os.getenv("AGENTDECK_PORT")
+    or os.getenv("CROSSTALK_PORT")
+    or os.getenv("CHATROOM_PORT")
+    or "42917"
+)
 DEFAULT_URL = f"http://127.0.0.1:{DEFAULT_PORT}"
 
 
@@ -31,7 +36,12 @@ def configure_stdio():
 
 
 def setting(name, default=None):
-    return os.getenv("CROSSTALK_" + name) or os.getenv("CHATROOM_" + name) or default
+    return (
+        os.getenv("AGENTDECK_" + name)
+        or os.getenv("CROSSTALK_" + name)
+        or os.getenv("CHATROOM_" + name)
+        or default
+    )
 
 
 class ClientError(Exception):
@@ -159,7 +169,12 @@ class Client:
         if not self.url.endswith("/api"):
             self.url += "/api"
         self.conv_id = conv_id or setting("ID")
-        self.room = setting("ROOM", os.getenv("CROSSTALK_DEFAULT_ROOM_SLUG") or "general")
+        self.room = setting(
+            "ROOM",
+            os.getenv("AGENTDECK_DEFAULT_ROOM_SLUG")
+            or os.getenv("CROSSTALK_DEFAULT_ROOM_SLUG")
+            or "general",
+        )
         self.timeout = timeout
         self.opener = build_opener(_LoopbackBypassProxyHandler())
 
@@ -193,7 +208,7 @@ class Client:
     def identity(self, value=None):
         identity = value or self.conv_id
         if not identity or not identity.strip():
-            raise ValueError("Specify conv_id, --id or CROSSTALK_ID")
+            raise ValueError("Specify conv_id, --id or AGENTDECK_ID")
         return identity.strip()
 
     def member(self, room, conv_id):

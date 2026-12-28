@@ -242,15 +242,15 @@ def mcp_config(request: Request):
     url = str(request.base_url).rstrip("/")
     command = sys.executable
     args = [str(config.PROJECT_ROOT / "cli" / "mcp_server.py")]
-    server = {"command": command, "args": args, "env": {"CROSSTALK_URL": url}}
-    common = {"mcpServers": {"crosstalk": server}}
+    server = {"command": command, "args": args, "env": {"AGENTDECK_URL": url}}
+    common = {"mcpServers": {"agentdeck": server}}
     return {
         "antigravity": common, "claude": common, "cursor": common,
-        "codex": {"mcp_servers": {"crosstalk": server}},
+        "codex": {"mcp_servers": {"agentdeck": server}},
         "codex_toml": (
-            "[mcp_servers.crosstalk]\n"
+            "[mcp_servers.agentdeck]\n"
             f"command = {json.dumps(command, ensure_ascii=False)}\n"
             f"args = {json.dumps(args, ensure_ascii=False)}\n"
-            f"env = {{ CROSSTALK_URL = {json.dumps(url)} }}\n"
+            f"env = {{ AGENTDECK_URL = {json.dumps(url)} }}\n"
         ),
     }

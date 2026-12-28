@@ -83,7 +83,7 @@ async def queue_message(thread_id: str, message: str, *, timeout: float = 15,
 
 
 async def queue_alarm(thread_id: str, alarm_id: int, message: str) -> bool:
-    return await queue_message(thread_id, f"Crosstalk alarm #{alarm_id}: {message}")
+    return await queue_message(thread_id, f"AgentDeck alarm #{alarm_id}: {message}")
 
 
 def _pending(conv_id: str) -> list:
@@ -109,7 +109,7 @@ async def deliver_pending(conv_id: str, *, resume_on_failure: bool = False) -> i
     """Wake the agent by reference. Keep room contents out of the process list."""
     count = 0
     for row in await asyncio.to_thread(_pending, conv_id):
-        message = f"Crosstalk: check pending message #{row['seq']} in room {row['slug']}."
+        message = f"AgentDeck: check pending message #{row['seq']} in room {row['slug']}."
         if await queue_message(row["thread"], message, resume_on_failure=resume_on_failure):
             count += await asyncio.to_thread(_mark_delivered, conv_id, row["seq"])
     return count

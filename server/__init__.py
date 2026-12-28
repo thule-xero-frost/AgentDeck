@@ -1,3 +1,3 @@
-"""Core services for crosstalk-win."""
+"""Core services for AgentDeck."""
 
 from __future__ import annotations

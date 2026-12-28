@@ -23,7 +23,7 @@ def report(conv_id, state, remind):
         if pending:
             # Don't inject untrusted message text into system context or mark it read.
             seqs = ", ".join(f"#{m['seq']}" for m in pending[:10])
-            return f"Crosstalk has pending mentions ({seqs}). Use pending to read them."
+            return f"AgentDeck has pending mentions ({seqs}). Use pending to read them."
     return None
 
 

@@ -1,4 +1,4 @@
-"""Crosstalk CLI. Agent commands need only the Python standard library."""
+"""AgentDeck CLI. Agent commands need only the Python standard library."""
 
 from __future__ import annotations
 
@@ -83,11 +83,11 @@ def watch(client, args):
 
 def parser():
     common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
-    common.add_argument("--url", help="server base URL (CROSSTALK_URL or CHATROOM_URL)")
-    common.add_argument("--id", "--conv-id", dest="conv_id", help="CROSSTALK_ID or CHATROOM_ID")
+    common.add_argument("--url", help="server base URL (AGENTDECK_URL, CROSSTALK_URL or CHATROOM_URL)")
+    common.add_argument("--id", "--conv-id", dest="conv_id", help="AGENTDECK_ID, CROSSTALK_ID or CHATROOM_ID")
     common.add_argument("--room", "-r", help="room slug (default general)")
     common.add_argument("--json", action="store_true", help="compact JSON output")
-    root = argparse.ArgumentParser(prog="chatroom", parents=[common], description=__doc__)
+    root = argparse.ArgumentParser(prog="agentdeck", parents=[common], description=__doc__)
     commands = root.add_subparsers(required=True, dest="command")
 
     def command(name, description, parent=commands):
@@ -226,7 +226,7 @@ def main(argv=None):
         if result is not None:
             emit(result, args.json)
     except (OSError, ValueError, ClientError, ImportError) as exc:
-        print(f"chatroom: {exc}", file=sys.stderr)
+        print(f"agentdeck: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

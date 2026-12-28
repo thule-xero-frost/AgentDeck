@@ -1,4 +1,4 @@
-"""Manage Crosstalk commands in Claude Code's nested matcher groups."""
+"""Manage AgentDeck commands in Claude Code's nested matcher groups."""
 
 from __future__ import annotations
 

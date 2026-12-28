@@ -1,4 +1,4 @@
-"""Crosstalk ASGI application."""
+"""AgentDeck ASGI application."""
 
 from __future__ import annotations
 
@@ -124,7 +124,7 @@ async def lifespan(app: FastAPI):
 
 
 def create_app() -> FastAPI:
-    application = FastAPI(title="Crosstalk", lifespan=lifespan)
+    application = FastAPI(title="AgentDeck", lifespan=lifespan)
     application.add_middleware(LocalHost)
     for module in (auth, rooms, messages, agents, board, tasks, workflows, alarms, alerts, system):
         application.include_router(module.router)

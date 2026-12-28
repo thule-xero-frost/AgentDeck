@@ -91,7 +91,7 @@ function useAlertCue(settings: Settings) {
     }
     if (settings.toast_enabled && globalThis.Notification?.permission === 'granted' && !document.hasFocus()) {
       try {
-        const notification = new Notification('CrossTalk', { body: '@Human · #' + seq, tag: 'alert-' + seq })
+        const notification = new Notification('AgentDeck', { body: '@Human · #' + seq, tag: 'alert-' + seq })
         notification.onclick = () => { window.focus(); notification.close() }
       } catch { /* Keep the in-app banner on platforms without desktop notifications. */ }
     }
@@ -528,7 +528,7 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
     <aside className="sidebar" id="sidebar" ref={sidebar} data-open={menu} inert={compact && !menu}
       aria-label={t(language, 'workspace')}>
       <header className="toolbar">
-        <div className="brand"><img src="/crosstalk-win.svg" alt="" width="32" height="32" />CrossTalk</div>
+        <div className="brand"><img src="/agentdeck.svg" alt="" width="32" height="32" />AgentDeck</div>
         <button className="mobile" aria-label={t(language, 'close')} onClick={() => {
           setMenu(false); toggle.current?.focus()
         }}>✕</button>
@@ -608,7 +608,7 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
               {zh ? '更早的消息' : 'Load earlier messages'}</button>}
             {!history.messages.length && !history.loading && !history.failed &&
               <div className="empty">
-                <img width="48" height="48" alt="" src="/crosstalk-win.svg" />
+                <img width="48" height="48" alt="" src="/agentdeck.svg" />
                 <h2>{room.name}</h2><small>{room.description || (zh ? '发送第一条消息，或邀请助手加入。'
                   : 'Send the first message or invite an agent.')}</small>
                 <button onClick={() => open('invite')}>＋ {t(language, 'invite')}</button>
@@ -752,7 +752,7 @@ export default function App() {
       }).catch(() => setFailed(true))
     }} onSettings={setSettings} />
   return <main className="welcome"><section className="surface welcome-panel">
-    <h1>CrossTalk</h1>
+    <h1>AgentDeck</h1>
     {health && settings ? <RoomForm language={language} onClose={() => setAttempt(attempt + 1)} onSave={saveRoom} />
       : <p role="status">{t(language, failed ? 'offline' : 'pending')}</p>}
     {failed && <button onClick={() => setAttempt(attempt + 1)}>{t(language, 'retry')}</button>}

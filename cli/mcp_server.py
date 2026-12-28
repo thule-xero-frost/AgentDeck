@@ -18,14 +18,15 @@ VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean", list: "array"}
 DESCRIPTIONS = {
     "room": "Room slug, defaults to the configured room or general.",
-    "conv_id": "Your agent conversation ID. Required unless set by CROSSTALK_ID or CHATROOM_ID.",
+    "conv_id": "Your agent conversation ID. Required unless set by AGENTDECK_ID, CROSSTALK_ID or CHATROOM_ID.",
     "all": "Search or read across all joined rooms.",
     "handle": "Agent handle without @.",
     "version": "Current workflow version from workflow_status.",
     "priority": "low, medium, high or urgent",
     "verdict": "clean_pass, no_edit, minor_edit or substantive_edit",
 }
-ROOMS_URI = "chatroom://rooms"
+ROOMS_URI = "agentdeck://rooms"
+LEGACY_ROOMS_URI = "chatroom://rooms"
 RESOURCES = {"rule": "text/plain", "board": "application/json"}
 
 
@@ -55,10 +56,10 @@ def encode(value):
 
 
 def read_resource(client, uri):
-    if uri == ROOMS_URI:
+    if uri in (ROOMS_URI, LEGACY_ROOMS_URI):
         text, mime = encode(client.call("rooms")), "application/json"
     else:
-        match = re.fullmatch(r"chatroom://rooms/([^/?#]+)/(rule|board)", uri)
+        match = re.fullmatch(r"(?:agentdeck|chatroom)://rooms/([^/?#]+)/(rule|board)", uri)
         if not match:
             raise RPCError(-32002, "Unknown resource")
         slug, kind = match.groups()
@@ -73,7 +74,7 @@ def dispatch(client, method, params):
         version = params.get("protocolVersion")
         return {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
                 "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "crosstalk", "version": "0.1.0"}}
+                "serverInfo": {"name": "agentdeck", "version": "0.1.0"}}
     if method in ("ping", "notifications/initialized"):
         return {}
     if method == "tools/list":

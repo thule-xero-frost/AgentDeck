@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_unified_default_port_is_42917(monkeypatch):
+    monkeypatch.delenv("AGENTDECK_PORT", raising=False)
     monkeypatch.delenv("CROSSTALK_PORT", raising=False)
     monkeypatch.delenv("CHATROOM_PORT", raising=False)
     assert client.DEFAULT_PORT == 42917
@@ -51,33 +52,34 @@ def test_run_tray_reuses_already_running_server(monkeypatch):
 def test_windows_cmd_and_ps1_shims_help():
     if sys.platform != "win32":
         return
-    cmd_shim = ROOT / "bin" / "chatroom.cmd"
-    ps1_shim = ROOT / "bin" / "chatroom.ps1"
-    assert cmd_shim.is_file()
-    assert ps1_shim.is_file()
+    for name in ("agentdeck", "chatroom"):
+        cmd_shim = ROOT / "bin" / f"{name}.cmd"
+        ps1_shim = ROOT / "bin" / f"{name}.ps1"
+        assert cmd_shim.is_file()
+        assert ps1_shim.is_file()
 
-    proc_cmd = subprocess.run(
-        ["cmd.exe", "/c", str(cmd_shim), "--help"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=15,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        check=False,
-    )
-    assert proc_cmd.returncode == 0
-    assert "usage: chatroom" in proc_cmd.stdout.lower()
+        proc_cmd = subprocess.run(
+            ["cmd.exe", "/c", str(cmd_shim), "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+        assert proc_cmd.returncode == 0
+        assert "usage: agentdeck" in proc_cmd.stdout.lower()
 
-    proc_ps1 = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1_shim), "--help"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=15,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        check=False,
-    )
-    assert proc_ps1.returncode == 0
-    assert "usage: chatroom" in proc_ps1.stdout.lower()
+        proc_ps1 = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1_shim), "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+        assert proc_ps1.returncode == 0
+        assert "usage: agentdeck" in proc_ps1.stdout.lower()

@@ -41,9 +41,9 @@ def matches(entry, hook_path):
 
 
 def _edit(config, install):
-    section = config.get("crosstalk", {})
+    section = config.get("agentdeck", {})
     if not isinstance(section, dict):
-        raise ValueError("Invalid crosstalk hook definition")
+        raise ValueError("Invalid agentdeck hook definition")
     found = []
     for event in EVENTS:
         entries = section.get(event, [])
@@ -59,9 +59,25 @@ def _edit(config, install):
             else:
                 section.pop(event)
     if install:
-        config["crosstalk"] = section
+        config["agentdeck"] = section
     elif any(found) and not section:
-        config.pop("crosstalk")
+        config.pop("agentdeck")
+    # Also clean legacy crosstalk section entries that point to our hook when uninstalling.
+    if not install and isinstance(config.get("crosstalk"), dict):
+        legacy = config["crosstalk"]
+        legacy_removed = False
+        for event in EVENTS:
+            entries = legacy.get(event, [])
+            if isinstance(entries, list):
+                kept = [item for item in entries if not matches(item, HOOK)]
+                if len(kept) < len(entries):
+                    legacy_removed = True
+                    if kept:
+                        legacy[event] = kept
+                    else:
+                        legacy.pop(event)
+        if legacy_removed and not legacy:
+            config.pop("crosstalk")
     return all(found)
 
 

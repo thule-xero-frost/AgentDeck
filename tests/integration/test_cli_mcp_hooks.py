@@ -51,8 +51,8 @@ def live(core, monkeypatch):
 
 
 def process(live, *args, stdin=b"", ok=True, legacy=False):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CROSSTALK_", "CHATROOM_"))}
-    prefix = "CHATROOM_" if legacy else "CROSSTALK_"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTDECK_", "CROSSTALK_", "CHATROOM_"))}
+    prefix = "CHATROOM_" if legacy else "AGENTDECK_"
     env.update({prefix + "URL": live.url.removesuffix("/api"), prefix + "ID": live.conv_id,
                 prefix + "ROOM": live.room, "PYTHONIOENCODING": "cp936",
                 "HTTP_PROXY": "http://127.0.0.1:1", "NO_PROXY": ""})
@@ -178,15 +178,15 @@ def test_mcp_frames(live, entry):
     tool("unread")
     tool("board_set", key="plan", content=TEXT)
     request("resources/list")
-    uri = "chatroom://rooms/" + live.room
-    for resource in ("chatroom://rooms", uri + "/rule", uri + "/board"):
+    uri = "agentdeck://rooms/" + live.room
+    for resource in ("agentdeck://rooms", uri + "/rule", uri + "/board"):
         request("resources/read", uri=resource)
     tool("send", content=TEXT, sender_role="human")
     tool("send", content=TEXT, handle="Human")
     tool("human_send", content=TEXT)
     tool("auth")
     request("missing")
-    request("resources/read", uri="chatroom://rooms/../rule")
+    request("resources/read", uri="agentdeck://rooms/../rule")
     tool("signal", name="missing")
     request("ping")
     frames = [json.dumps(c, ensure_ascii=False).encode("utf-8") for c in calls]
@@ -210,7 +210,7 @@ def test_mcp_frames(live, entry):
     assert json.loads(replies[4]["result"]["content"][0]["text"])["content"] == TEXT
     assert len(replies[7]["result"]["resources"]) >= 3
     for response in replies[8:11]:
-        assert response["result"]["contents"][0]["uri"].startswith("chatroom://rooms")
+        assert response["result"]["contents"][0]["uri"].startswith("agentdeck://rooms")
     assert TEXT in replies[10]["result"]["contents"][0]["text"]
     assert replies[11]["error"]["code"] == -32602
     assert replies[12]["result"]["isError"]
@@ -224,7 +224,7 @@ def test_install_round_trip(live, tmp_path, monkeypatch, target, installer):
     path = tmp_path / f"配置 文件 {target}.json"
     unrelated = {"type": "command", "command": "other/chatroom_hook.py.bak"}
     original = {"description": TEXT, "hooks": {"Stop": [{"hooks": [unrelated]}]},
-                "crosstalk": {"Stop": [unrelated]}, "other": {"SessionStart": [unrelated]}}
+                "agentdeck": {"Stop": [unrelated]}, "other": {"SessionStart": [unrelated]}}
     path.write_text(json.dumps(original, ensure_ascii=False), encoding="utf-8")
     query = {"target": target, "path": str(path)}
     endpoint = "/hooks/install"
@@ -247,7 +247,7 @@ def test_install_round_trip(live, tmp_path, monkeypatch, target, installer):
             if installer is claude:
                 item = config["hooks"][event][-1]["hooks"][0]
             else:
-                item = config["crosstalk"][event][-1]
+                item = config["agentdeck"][event][-1]
             assert item["command"] == expected
         assert not live.request("POST", endpoint, dict(query, action="install"))["changed"]
         assert content == path.read_text(encoding="utf-8")
@@ -270,10 +270,10 @@ def test_install_round_trip(live, tmp_path, monkeypatch, target, installer):
 
 def test_mcp_config(live):
     configs = live.request("GET", "/mcp/config")
-    server = configs["codex"]["mcp_servers"]["crosstalk"]
+    server = configs["codex"]["mcp_servers"]["agentdeck"]
     assert server["command"] == sys.executable
     assert server["args"] == [str(MCP)]
-    assert server["env"]["CROSSTALK_URL"] + "/api" == live.url
-    assert "[mcp_servers.crosstalk]" in configs["codex_toml"]
+    assert server["env"]["AGENTDECK_URL"] + "/api" == live.url
+    assert "[mcp_servers.agentdeck]" in configs["codex_toml"]
     for target in ("antigravity", "claude", "cursor"):
-        assert configs[target]["mcpServers"]["crosstalk"] == server
+        assert configs[target]["mcpServers"]["agentdeck"] == server

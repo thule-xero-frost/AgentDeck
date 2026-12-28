@@ -11,11 +11,29 @@ import threading
 import time
 from pathlib import Path
 
+def _default_db_path(data_dir: Path) -> Path:
+    preferred = data_dir / "agentdeck.db"
+    legacy = data_dir / "crosstalk.db"
+    return legacy if not preferred.exists() and legacy.exists() else preferred
+
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = Path(os.environ.get("CROSSTALK_DATA_DIR") or PROJECT_ROOT / "data")
-DB_PATH = Path(os.environ.get("CROSSTALK_DB_PATH") or DATA_DIR / "crosstalk.db")
+DATA_DIR = Path(
+    os.environ.get("AGENTDECK_DATA_DIR")
+    or os.environ.get("CROSSTALK_DATA_DIR")
+    or PROJECT_ROOT / "data"
+)
+DB_PATH = Path(
+    os.environ.get("AGENTDECK_DB_PATH")
+    or os.environ.get("CROSSTALK_DB_PATH")
+    or _default_db_path(DATA_DIR)
+)
 SETTINGS_PATH = DATA_DIR / "settings.json"
-ROOMS_DIR = Path(os.environ.get("CROSSTALK_ROOMS_DIR") or PROJECT_ROOT / "rooms")
+ROOMS_DIR = Path(
+    os.environ.get("AGENTDECK_ROOMS_DIR")
+    or os.environ.get("CROSSTALK_ROOMS_DIR")
+    or PROJECT_ROOT / "rooms"
+)
 WEB_DIST_DIR = PROJECT_ROOT / "web" / "dist"
 MAX_MESSAGE_CHARS = 4000
 DEFAULT_BOARD_MAX_CHARS = 600
@@ -147,13 +165,21 @@ def _valid_slug(slug: str) -> bool:
     return bool(re.fullmatch(r"[\w-]{1,80}", slug)) and not unsafe_path_syntax(slug)
 
 
-_handle = os.environ.get("CROSSTALK_HUMAN_HANDLE", "").strip().lstrip("@")
+_handle = (
+    os.environ.get("AGENTDECK_HUMAN_HANDLE")
+    or os.environ.get("CROSSTALK_HUMAN_HANDLE")
+    or ""
+).strip().lstrip("@")
 HUMAN_HANDLE = (
     _handle
     if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", _handle) and _handle.lower() != "all"
     else "Human"
 )
-_slug = os.environ.get("CROSSTALK_DEFAULT_ROOM_SLUG", "").strip()
+_slug = (
+    os.environ.get("AGENTDECK_DEFAULT_ROOM_SLUG")
+    or os.environ.get("CROSSTALK_DEFAULT_ROOM_SLUG")
+    or ""
+).strip()
 DEFAULT_ROOM_SLUG = _slug if _valid_slug(_slug) else "general"
 
 

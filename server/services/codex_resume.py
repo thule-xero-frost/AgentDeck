@@ -59,7 +59,7 @@ async def _conversation(proc, thread_id: str, message: str) -> bool:
                     raise ValueError("Codex request failed")
                 return packet["result"]
 
-    await request(1, "initialize", {"clientInfo": {"name": "crosstalk", "version": "0.1.0"}})
+    await request(1, "initialize", {"clientInfo": {"name": "agentdeck", "version": "0.1.0"}})
     await send({"method": "initialized", "params": {}})
     await request(2, "thread/resume", {"threadId": thread_id})
     result = await request(3, "turn/start", {

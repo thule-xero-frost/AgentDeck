@@ -193,7 +193,7 @@ def begin_registration(password: str, *, host: str, origin: str, client_ip: str)
             user_id = conn.execute("SELECT user_id FROM auth_config WHERE id=1").fetchone()[0]
             existing = _credentials(conn)
         options = webauthn.generate_registration_options(
-            rp_id="localhost", rp_name="Crosstalk", user_name=config.HUMAN_HANDLE,
+            rp_id="localhost", rp_name="AgentDeck", user_name=config.HUMAN_HANDLE,
             user_id=bytes.fromhex(user_id), exclude_credentials=existing,
             timeout=_CHALLENGE_TTL * 1000, hints=[PublicKeyCredentialHint.CLIENT_DEVICE],
             authenticator_selection=AuthenticatorSelectionCriteria(

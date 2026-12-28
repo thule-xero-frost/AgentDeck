@@ -1,4 +1,4 @@
-"""FastAPI routers for Crosstalk."""
+"""FastAPI routers for AgentDeck."""
 
 from __future__ import annotations
 

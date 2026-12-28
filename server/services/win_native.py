@@ -150,7 +150,7 @@ $doc.LoadXml('<toast><visual><binding template="ToastGeneric"><text>' +
     $env:CT_ROOM + ' / ' + $env:CT_SENDER + '</text><text>' + $env:CT_PREVIEW +
     '</text></binding></visual></toast>')
 $toast = [Windows.UI.Notifications.ToastNotification]::new($doc)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Crosstalk').Show($toast)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('AgentDeck').Show($toast)
 """
 
 
@@ -286,7 +286,10 @@ def _hook_installed_status() -> dict[str, bool]:
     from hooks.claude import install_hooks as claude_hooks
 
     status_map = {
-        "codex": any((Path.home() / ".codex" / "hooks").glob("*crosstalk*")),
+        "codex": (
+            any((Path.home() / ".codex" / "hooks").glob("*agentdeck*"))
+            or any((Path.home() / ".codex" / "hooks").glob("*crosstalk*"))
+        ),
         "claude": False,
         "agy": False,
     }

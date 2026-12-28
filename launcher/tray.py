@@ -17,7 +17,11 @@ from typing import Any
 
 from server import config
 
-DEFAULT_STARTUP_TIMEOUT = float(os.getenv("CROSSTALK_STARTUP_TIMEOUT") or "90")
+DEFAULT_STARTUP_TIMEOUT = float(
+    os.getenv("AGENTDECK_STARTUP_TIMEOUT")
+    or os.getenv("CROSSTALK_STARTUP_TIMEOUT")
+    or "90"
+)
 
 _BROWSER_CANDIDATES = (
     Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
@@ -120,7 +124,7 @@ def copy_to_clipboard(text: str) -> bool:
 
 
 def create_tray_icon_image(size: int = 64):
-    """Generate a crisp Windows 11-style Crosstalk chat bubble icon via Pillow."""
+    """Generate a crisp Windows 11-style AgentDeck icon via Pillow."""
     from PIL import Image, ImageDraw
 
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -157,7 +161,7 @@ def is_headless_pythonw() -> bool:
 
 
 def is_server_alive(host: str = "127.0.0.1", port: int = 42917, timeout: float = 1.5) -> bool:
-    """Check whether a local Crosstalk server is already healthy (bypassing system proxies)."""
+    """Check whether a local AgentDeck server is already healthy (bypassing system proxies)."""
     url = f"http://{host}:{port}/api/health"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -231,7 +235,7 @@ class ManagedServer:
                 except BaseException as exc:  # pragma: no cover - surfaced to start()
                     self._start_error = exc
 
-            worker = threading.Thread(target=_serve, name="crosstalk-uvicorn", daemon=True)
+            worker = threading.Thread(target=_serve, name="agentdeck-uvicorn", daemon=True)
             self._server = server
             self._thread = worker
             worker.start()
@@ -242,13 +246,13 @@ class ManagedServer:
                 err = self._start_error
                 if err is not None:
                     raise RuntimeError(
-                        f"Crosstalk server failed to start on {self.host}:{self.port}: {err}"
+                        f"AgentDeck server failed to start on {self.host}:{self.port}: {err}"
                     ) from err
-                raise RuntimeError(f"Crosstalk server failed to start on {self.host}:{self.port}")
+                raise RuntimeError(f"AgentDeck server failed to start on {self.host}:{self.port}")
             if time.monotonic() > deadline:
                 server.should_exit = True
                 raise TimeoutError(
-                    f"Timed out after {startup_timeout:.0f}s waiting for Crosstalk server on {self.host}:{self.port}"
+                    f"Timed out after {startup_timeout:.0f}s waiting for AgentDeck server on {self.host}:{self.port}"
                 )
             time.sleep(0.05)
 
@@ -290,10 +294,10 @@ def _is_toast_enabled(_item: Any = None) -> bool:
 
 
 def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool = True) -> None:
-    """Start local Crosstalk server and attach a Windows system tray icon."""
+    """Start local AgentDeck server and attach a Windows system tray icon."""
     url = local_ui_url(port)
 
-    # If Crosstalk Win is already running on this port, simply open/focus the UI window.
+    # If AgentDeck is already running on this port, simply open/focus the UI window.
     if is_server_alive(host, port):
         if open_on_start:
             open_web_ui(port, app_mode=True)
@@ -308,11 +312,11 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
             managed.start()
         except Exception as exc:
             log_path = _log_tray_error(exc)
-            _show_error_dialog("Crosstalk Win 启动失败", f"{exc}\n\n日志文件：{log_path}")
+            _show_error_dialog("AgentDeck 启动失败", f"{exc}\n\n日志文件：{log_path}")
             raise
         if open_on_start:
             open_web_ui(port, app_mode=True)
-        print(f"Crosstalk Win running at {url} (tray unavailable; press Ctrl+C to stop)", flush=True)
+        print(f"AgentDeck running at {url} (tray unavailable; press Ctrl+C to stop)", flush=True)
         try:
             while True:
                 time.sleep(0.5)
@@ -343,13 +347,13 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
         def _do_restart() -> None:
             ready.clear()
             try:
-                icon.title = f"Crosstalk Win (Restarting {url}...)"
+                icon.title = f"AgentDeck (Restarting {url}...)"
                 managed.restart()
                 ready.set()
-                icon.title = f"Crosstalk Win ({url})"
+                icon.title = f"AgentDeck ({url})"
             except Exception as exc:
                 log_path = _log_tray_error(exc)
-                _show_error_dialog("Crosstalk Win 重启失败", f"{exc}\n\n日志文件：{log_path}")
+                _show_error_dialog("AgentDeck 重启失败", f"{exc}\n\n日志文件：{log_path}")
 
         threading.Thread(target=_do_restart, daemon=True).start()
 
@@ -357,7 +361,7 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
         icon.stop()
 
     menu = pystray.Menu(
-        pystray.MenuItem("Open Crosstalk (App Window)", on_open_app, default=True),
+        pystray.MenuItem("Open AgentDeck (App Window)", on_open_app, default=True),
         pystray.MenuItem("Open in Default Browser", on_open_browser),
         pystray.MenuItem(f"Copy URL ({url})", on_copy_url),
         pystray.Menu.SEPARATOR,
@@ -365,12 +369,12 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
         pystray.MenuItem("Windows Toast Notifications", _toggle_toast, checked=_is_toast_enabled),
         pystray.MenuItem("Restart Local Server", on_restart),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Quit Crosstalk Win", on_quit),
+        pystray.MenuItem("Quit AgentDeck", on_quit),
     )
     icon = pystray.Icon(
-        "CrosstalkWin",
+        "AgentDeck",
         create_tray_icon_image(64),
-        f"Crosstalk Win (Starting {url}...)",
+        f"AgentDeck (Starting {url}...)",
         menu,
     )
 
@@ -380,12 +384,12 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
             managed.start()
         except Exception as exc:
             log_path = _log_tray_error(exc)
-            print(f"chatroom tray failed: {exc} (see {log_path})", file=sys.stderr, flush=True)
-            _show_error_dialog("Crosstalk Win 启动失败", f"{exc}\n\n日志文件：{log_path}")
+            print(f"agentdeck tray failed: {exc} (see {log_path})", file=sys.stderr, flush=True)
+            _show_error_dialog("AgentDeck 启动失败", f"{exc}\n\n日志文件：{log_path}")
             tray_icon.stop()
             return
         ready.set()
-        tray_icon.title = f"Crosstalk Win ({url})"
+        tray_icon.title = f"AgentDeck ({url})"
         if open_on_start:
             open_web_ui(port, app_mode=True)
 
@@ -396,5 +400,10 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
 
 
 if __name__ == "__main__":
-    default_port = int(os.getenv("CROSSTALK_PORT") or os.getenv("CHATROOM_PORT") or "42917")
+    default_port = int(
+        os.getenv("AGENTDECK_PORT")
+        or os.getenv("CROSSTALK_PORT")
+        or os.getenv("CHATROOM_PORT")
+        or "42917"
+    )
     run_tray(port=default_port)

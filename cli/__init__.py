@@ -1,1 +1,1 @@
-"""Standard-library clients for Crosstalk."""
+"""Standard-library clients for AgentDeck."""

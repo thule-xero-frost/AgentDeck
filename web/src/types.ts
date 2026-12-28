@@ -345,7 +345,7 @@ interface HookInfo {
 export type HookStatus = Partial<Record<HookTarget, HookInfo | { installed: false; error: string }>>
 export type HookResult = HookInfo & Pick<HookChange, 'target' | 'action'> & { ok: true }
 interface McpServers {
-  crosstalk: { command: string; args: string[]; env: { CROSSTALK_URL: string } }
+  agentdeck: { command: string; args: string[]; env: { AGENTDECK_URL: string } }
 }
 export interface McpConfig {
   antigravity: { mcpServers: McpServers }

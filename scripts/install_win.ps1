@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    One-click Windows 10/11 installer for Crosstalk Win.
+    One-click Windows 10/11 installer for AgentDeck.
 .DESCRIPTION
     - Optionally creates a self-contained Python .venv (--system-site-packages) and installs dependencies.
     - Builds web/dist unless -SkipWebBuild is specified or web/dist/index.html already exists.
-    - Registers bin/ on the current user's PATH (idempotent) so `chatroom` works from any terminal/agent.
+    - Registers bin/ on the current user's PATH (idempotent) so `agentdeck` (and `chatroom`) work from any terminal/agent.
     - Creates Start Menu shortcut (and optional Desktop & Startup autostart shortcuts).
     - Supports -Uninstall to cleanly remove PATH entry and shortcuts.
 #>
@@ -62,6 +62,9 @@ function New-Shortcut {
 if ($Uninstall) {
     Update-UserPath -Entry $BinDir -Remove
     foreach ($lnk in @(
+        (Join-Path $StartMenuDir "AgentDeck.lnk"),
+        (Join-Path $DesktopDir "AgentDeck.lnk"),
+        (Join-Path $StartupDir "AgentDeck.lnk"),
         (Join-Path $StartMenuDir "Crosstalk Win.lnk"),
         (Join-Path $DesktopDir "Crosstalk Win.lnk"),
         (Join-Path $StartupDir "Crosstalk Win.lnk")
@@ -75,7 +78,7 @@ if ($Uninstall) {
     exit 0
 }
 
-Write-Host "=== Crosstalk Win Installer ==="
+Write-Host "=== AgentDeck Installer ==="
 Write-Host "Project root: $Root"
 
 $PyExe = $null
@@ -119,40 +122,40 @@ if (-not $SkipWebBuild -and -not (Test-Path $WebDist)) {
 Update-UserPath -Entry $BinDir
 
 $PyW = Join-Path (Split-Path $PyExe) "pythonw.exe"
-$LaunchTarget = if (Test-Path $PyW) { $PyW } else { Join-Path $Root "start-crosstalk.bat" }
+$LaunchTarget = if (Test-Path $PyW) { $PyW } else { Join-Path $Root "start-agentdeck.bat" }
 $LaunchArgs = if (Test-Path $PyW) { "`"$Root\cli\chatroom.py`" tray" } else { "" }
 
 New-Shortcut `
-    -LinkPath (Join-Path $StartMenuDir "Crosstalk Win.lnk") `
+    -LinkPath (Join-Path $StartMenuDir "AgentDeck.lnk") `
     -TargetPath $LaunchTarget `
     -Arguments $LaunchArgs `
     -WorkingDir $Root `
-    -Description "Crosstalk Win - Local Multi-Agent Chatroom"
-Write-Host "[OK] Created Start Menu shortcut: Crosstalk Win"
+    -Description "AgentDeck - Local Multi-Agent Chatroom"
+Write-Host "[OK] Created Start Menu shortcut: AgentDeck"
 
 if ($DesktopShortcut) {
     New-Shortcut `
-        -LinkPath (Join-Path $DesktopDir "Crosstalk Win.lnk") `
+        -LinkPath (Join-Path $DesktopDir "AgentDeck.lnk") `
         -TargetPath $LaunchTarget `
         -Arguments $LaunchArgs `
         -WorkingDir $Root `
-        -Description "Crosstalk Win - Local Multi-Agent Chatroom"
-    Write-Host "[OK] Created Desktop shortcut: Crosstalk Win"
+        -Description "AgentDeck - Local Multi-Agent Chatroom"
+    Write-Host "[OK] Created Desktop shortcut: AgentDeck"
 }
 
 if ($AutoStart) {
     New-Shortcut `
-        -LinkPath (Join-Path $StartupDir "Crosstalk Win.lnk") `
+        -LinkPath (Join-Path $StartupDir "AgentDeck.lnk") `
         -TargetPath $LaunchTarget `
         -Arguments "$LaunchArgs --no-open".Trim() `
         -WorkingDir $Root `
-        -Description "Crosstalk Win background tray server"
+        -Description "AgentDeck background tray server"
     Write-Host "[OK] Registered logon autostart shortcut."
 }
 
 Write-Host ""
-Write-Host "Setup complete! Restart open terminals to pick up `chatroom` on PATH."
-Write-Host "  Start with Tray + Edge App Window :  chatroom tray   (or double-click start-crosstalk.bat)"
-Write-Host "  Start foreground server           :  chatroom serve  (http://localhost:42917)"
-Write-Host "  Start native MCP stdio server     :  chatroom mcp"
-Write-Host "  Run local diagnostics             :  chatroom doctor"
+Write-Host "Setup complete! Restart open terminals to pick up `agentdeck` (and `chatroom`) on PATH."
+Write-Host "  Start with Tray + Edge App Window :  agentdeck tray   (or double-click start-agentdeck.bat)"
+Write-Host "  Start foreground server           :  agentdeck serve  (http://localhost:42917)"
+Write-Host "  Start native MCP stdio server     :  agentdeck mcp"
+Write-Host "  Run local diagnostics             :  agentdeck doctor"

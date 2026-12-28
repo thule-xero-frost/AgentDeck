@@ -19,4 +19,4 @@ for /f "delims=" %%P in ('where pythonw.exe 2^>nul') do (
   exit /b 0
 )
 
-call "%ROOT%\bin\chatroom.cmd" tray %*
+call "%ROOT%\bin\agentdeck.cmd" tray %*

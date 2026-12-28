@@ -94,14 +94,14 @@ test('unified diffs track old and new line numbers and distinguish headers from 
 const invite = { room: 'team-1', platform: 'codex', handle: 'Dev_1', mode: 'powershell' }
 test('invites use the real PowerShell and Bash CLI syntax and local server port', () => {
   const ps = buildInvitePrompt(invite)
-  assert.match(ps, /\$env:CROSSTALK_URL = 'http:\/\/localhost:42917'/)
-  assert.match(ps, /\$env:CROSSTALK_ROOM = 'team-1'/)
-  assert.match(ps, /chatroom join Dev_1 --platform codex --platform-session-ref \$env:CROSSTALK_ID/)
+  assert.match(ps, /\$env:AGENTDECK_URL = 'http:\/\/localhost:42917'/)
+  assert.match(ps, /\$env:AGENTDECK_ROOM = 'team-1'/)
+  assert.match(ps, /agentdeck join Dev_1 --platform codex --platform-session-ref \$env:AGENTDECK_ID/)
   assert.match(ps, /Codex thread ID/)
-  assert.match(ps, /chatroom unread/)
+  assert.match(ps, /agentdeck unread/)
   const bash = buildInvitePrompt({ ...invite, platform: 'claude', mode: 'bash', convId: 'session-1' })
-  assert.match(bash, /export CROSSTALK_ID='session-1'/)
-  assert.match(bash, /--platform claude --platform-session-ref "\$CROSSTALK_ID"/)
+  assert.match(bash, /export AGENTDECK_ID='session-1'/)
+  assert.match(bash, /--platform claude --platform-session-ref "\$AGENTDECK_ID"/)
   assert.doesNotMatch(bash, /\$env:/)
 })
 
@@ -112,9 +112,9 @@ test('native MCP invites use tools and resources without shell commands', () => 
     assert.deepEqual(JSON.parse(join.slice(5)), {
       room: 'team-1', conv_id: 'session-1', handle: 'Dev_1', platform, platform_session_ref: 'session-1',
     })
-    assert.match(prompt, /chatroom:\/\/rooms\/team-1\/rule/)
+    assert.match(prompt, /agentdeck:\/\/rooms\/team-1\/rule/)
     assert.match(prompt, /board_list /)
-    assert.doesNotMatch(prompt, /chatroom join|\$env:|export /)
+    assert.doesNotMatch(prompt, /agentdeck join|\$env:|export /)
   }
 })
 
