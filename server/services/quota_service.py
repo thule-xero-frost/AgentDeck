@@ -148,7 +148,7 @@ def _agy_timeout_seconds() -> float:
                     return val
             except ValueError:
                 pass
-    return 18.0
+    return 30.0
 
 
 def _clamp_pct(value: float) -> float:
@@ -209,7 +209,8 @@ def _agy_usage() -> dict:
     if not cmd:
         return {}
     try:
-        proc = subprocess.run([*cmd, "usage", "--json"], **subprocess_options(cmd),
+        proc = subprocess.run([*cmd, "usage", "--json"], stdin=subprocess.DEVNULL,
+                              **subprocess_options(cmd),
                               capture_output=True, encoding="utf-8", errors="replace",
                               timeout=_agy_timeout_seconds())
         data = json.loads(proc.stdout) if proc.returncode == 0 else {}
