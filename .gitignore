@@ -1,0 +1,10 @@
+/data/
+/rooms/*
+!/rooms/RULE.md
+/.venv/
+/web/node_modules/
+/web/dist/
+/visual_previews/
+__pycache__/
+*.pyc
+.pytest_cache/
