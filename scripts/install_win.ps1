@@ -49,13 +49,16 @@ function Update-UserPath {
 }
 
 function New-Shortcut {
-    param([string]$LinkPath, [string]$TargetPath, [string]$Arguments, [string]$WorkingDir, [string]$Description)
+    param([string]$LinkPath, [string]$TargetPath, [string]$Arguments, [string]$WorkingDir, [string]$Description, [string]$IconLocation)
     $shell = New-Object -ComObject WScript.Shell
     $sc = $shell.CreateShortcut($LinkPath)
     $sc.TargetPath = $TargetPath
     $sc.Arguments = $Arguments
     $sc.WorkingDirectory = $WorkingDir
     $sc.Description = $Description
+    if ($IconLocation) {
+        $sc.IconLocation = $IconLocation
+    }
     $sc.Save()
 }
 
@@ -124,13 +127,16 @@ Update-UserPath -Entry $BinDir
 $PyW = Join-Path (Split-Path $PyExe) "pythonw.exe"
 $LaunchTarget = if (Test-Path $PyW) { $PyW } else { Join-Path $Root "start-agentdeck.bat" }
 $LaunchArgs = if (Test-Path $PyW) { "`"$Root\cli\chatroom.py`" tray" } else { "" }
+$IconFile = Join-Path $Root "launcher\agentdeck.ico"
+$IconLocation = if (Test-Path $IconFile) { "$IconFile,0" } else { "" }
 
 New-Shortcut `
     -LinkPath (Join-Path $StartMenuDir "AgentDeck.lnk") `
     -TargetPath $LaunchTarget `
     -Arguments $LaunchArgs `
     -WorkingDir $Root `
-    -Description "AgentDeck - Local Multi-Agent Chatroom"
+    -Description "AgentDeck - Local Multi-Agent Chatroom" `
+    -IconLocation $IconLocation
 Write-Host "[OK] Created Start Menu shortcut: AgentDeck"
 
 if ($DesktopShortcut) {
@@ -139,7 +145,8 @@ if ($DesktopShortcut) {
         -TargetPath $LaunchTarget `
         -Arguments $LaunchArgs `
         -WorkingDir $Root `
-        -Description "AgentDeck - Local Multi-Agent Chatroom"
+        -Description "AgentDeck - Local Multi-Agent Chatroom" `
+        -IconLocation $IconLocation
     Write-Host "[OK] Created Desktop shortcut: AgentDeck"
 }
 
@@ -149,9 +156,19 @@ if ($AutoStart) {
         -TargetPath $LaunchTarget `
         -Arguments "$LaunchArgs --no-open".Trim() `
         -WorkingDir $Root `
-        -Description "AgentDeck background tray server"
+        -Description "AgentDeck background tray server" `
+        -IconLocation $IconLocation
     Write-Host "[OK] Registered logon autostart shortcut."
 }
+
+# Notify Windows Explorer to immediately refresh shortcut icons without rebooting
+try {
+    Add-Type -Namespace Win32 -Name ShellNotify -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("shell32.dll")]
+public static extern void SHChangeNotify(int wEventId, int uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);
+"@ -ErrorAction SilentlyContinue
+    [Win32.ShellNotify]::SHChangeNotify(0x08000000, 0x0000, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
+} catch {}
 
 Write-Host ""
 Write-Host "Setup complete! Restart open terminals to pick up 'agentdeck' (and 'chatroom') on PATH."

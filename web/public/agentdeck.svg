@@ -1,19 +1,142 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="AgentDeck">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="AgentDeck">
   <defs>
-    <linearGradient id="ad-bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0f2342"/>
-      <stop offset="100%" stop-color="#173866"/>
+    <!-- Squircle clip -->
+    <clipPath id="tile-clip">
+      <rect x="20" y="20" width="472" height="472" rx="112" ry="112"/>
+    </clipPath>
+
+    <!-- Deep obsidian-sapphire studio background -->
+    <radialGradient id="bg-grad" cx="35%" cy="22%" r="85%">
+      <stop offset="0%" stop-color="#1E3A6E"/>
+      <stop offset="48%" stop-color="#0E1E3D"/>
+      <stop offset="100%" stop-color="#070E1F"/>
+    </radialGradient>
+
+    <!-- Ambient background aurora glows -->
+    <radialGradient id="glow-cyan" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-violet" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#8B5CF6" stop-opacity="0.36"/>
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-mint" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Outer glass rim bevel -->
+    <linearGradient id="rim-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.46"/>
+      <stop offset="35%" stop-color="#7DD3FC" stop-opacity="0.22"/>
+      <stop offset="75%" stop-color="#818CF8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08"/>
     </linearGradient>
-    <linearGradient id="ad-deck" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#79deff"/>
-      <stop offset="100%" stop-color="#92a5ff"/>
+
+    <!-- Top inner glass reflection -->
+    <linearGradient id="top-sheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
     </linearGradient>
+
+    <!-- Three floating deck layer gradients -->
+    <linearGradient id="deck-bottom" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.88"/>
+      <stop offset="55%" stop-color="#4F46E5" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#312E81" stop-opacity="0.9"/>
+    </linearGradient>
+    <linearGradient id="deck-mid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.92"/>
+      <stop offset="55%" stop-color="#2563EB" stop-opacity="0.86"/>
+      <stop offset="100%" stop-color="#4F46E5" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="deck-top" x1="10%" y1="0%" x2="90%" y2="100%">
+      <stop offset="0%" stop-color="#E0F7FF"/>
+      <stop offset="35%" stop-color="#7DD3FC"/>
+      <stop offset="72%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="deck-edge-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="50%" stop-color="#BAE6FD" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#C4B5FD" stop-opacity="0.35"/>
+    </linearGradient>
+
+    <!-- Agent orb gradients -->
+    <radialGradient id="orb-cyan" cx="35%" cy="30%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </radialGradient>
+    <radialGradient id="orb-mint" cx="35%" cy="30%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </radialGradient>
+    <radialGradient id="orb-violet" cx="35%" cy="30%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#A78BFA"/>
+      <stop offset="100%" stop-color="#6D28D9"/>
+    </radialGradient>
+
+    <!-- Drop shadows -->
+    <filter id="tile-shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#020617" flood-opacity="0.48"/>
+    </filter>
+    <filter id="layer-shadow" x="-20%" y="-25%" width="140%" height="165%">
+      <feDropShadow dx="0" dy="14" stdDeviation="12" flood-color="#020617" flood-opacity="0.52"/>
+    </filter>
+    <filter id="orb-glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#0B1224" flood-opacity="0.55"/>
+    </filter>
   </defs>
-  <rect width="32" height="32" rx="8" fill="url(#ad-bg)"/>
-  <path fill="url(#ad-deck)" opacity="0.32" d="M6 21.5L16 26.5L26 21.5L16 16.5Z"/>
-  <path fill="url(#ad-deck)" opacity="0.6" d="M6 16.5L16 21.5L26 16.5L16 11.5Z"/>
-  <path fill="url(#ad-deck)" d="M6 11.5L16 16.5L26 11.5L16 6.5Z"/>
-  <circle cx="11.5" cy="11.5" r="1.7" fill="#0f2342"/>
-  <circle cx="16" cy="11.5" r="1.7" fill="#82e3b7"/>
-  <circle cx="20.5" cy="11.5" r="1.7" fill="#ffffff"/>
+
+  <!-- Main rounded squircle badge -->
+  <g filter="url(#tile-shadow)">
+    <rect x="20" y="20" width="472" height="472" rx="112" ry="112" fill="url(#bg-grad)"/>
+    <g clip-path="url(#tile-clip)">
+      <circle cx="135" cy="115" r="210" fill="url(#glow-cyan)"/>
+      <circle cx="395" cy="395" r="220" fill="url(#glow-violet)"/>
+      <circle cx="256" cy="185" r="150" fill="url(#glow-mint)"/>
+      <!-- Subtle glossy top sheen -->
+      <ellipse cx="256" cy="40" rx="235" ry="96" fill="url(#top-sheen)"/>
+    </g>
+    <!-- Crisp glass specular border -->
+    <rect x="23" y="23" width="466" height="466" rx="109" ry="109" fill="none" stroke="url(#rim-grad)" stroke-width="6"/>
+  </g>
+
+  <!-- Bottom Deck Layer (Indigo Glass) -->
+  <g filter="url(#layer-shadow)">
+    <path d="M236 254 Q256 244 276 254 L402 317 Q422 327 402 337 L276 400 Q256 410 236 400 L110 337 Q90 327 110 317 Z"
+          fill="url(#deck-bottom)" stroke="#A5B4FC" stroke-opacity="0.55" stroke-width="3.5"/>
+  </g>
+
+  <!-- Middle Deck Layer (Sapphire-Cyan Glass) -->
+  <g filter="url(#layer-shadow)">
+    <path d="M236 188 Q256 178 276 188 L402 251 Q422 261 402 271 L276 334 Q256 344 236 334 L110 271 Q90 261 110 251 Z"
+          fill="url(#deck-mid)" stroke="#7DD3FC" stroke-opacity="0.72" stroke-width="3.5"/>
+  </g>
+
+  <!-- Top Deck Layer (Luminous Frosted Crystal) -->
+  <g filter="url(#layer-shadow)">
+    <path d="M236 122 Q256 112 276 122 L402 185 Q422 195 402 205 L276 268 Q256 278 236 268 L110 205 Q90 195 110 185 Z"
+          fill="url(#deck-top)" stroke="url(#deck-edge-light)" stroke-width="4.5"/>
+    <!-- Inner subtle inset panel on top deck -->
+    <path d="M242 138 Q256 131 270 138 L368 187 Q382 195 368 203 L270 252 Q256 259 242 252 L144 203 Q130 195 144 187 Z"
+          fill="#0B1934" fill-opacity="0.55" stroke="#E0F2FE" stroke-opacity="0.4" stroke-width="2.5"/>
+  </g>
+
+  <!-- Multi-Agent Collaboration Nodes & Synapses on Top Deck -->
+  <g filter="url(#orb-glow)">
+    <!-- Luminous connecting triad -->
+    <path d="M196 196 L256 168 L316 196 L256 224 Z"
+          fill="#38BDF8" fill-opacity="0.16" stroke="#E0F7FF" stroke-opacity="0.88" stroke-width="4.5" stroke-linejoin="round"/>
+    <!-- Three radiant agent orbs -->
+    <circle cx="196" cy="196" r="19" fill="url(#orb-cyan)" stroke="#FFFFFF" stroke-width="3.5"/>
+    <circle cx="256" cy="168" r="21" fill="url(#orb-mint)" stroke="#FFFFFF" stroke-width="3.5"/>
+    <circle cx="316" cy="196" r="19" fill="url(#orb-violet)" stroke="#FFFFFF" stroke-width="3.5"/>
+    <!-- Human/consensus core anchor -->
+    <circle cx="256" cy="224" r="11" fill="#FFFFFF" stroke="#7DD3FC" stroke-width="3"/>
+  </g>
 </svg>

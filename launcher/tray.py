@@ -124,8 +124,19 @@ def copy_to_clipboard(text: str) -> bool:
 
 
 def create_tray_icon_image(size: int = 64):
-    """Generate a crisp Windows 11-style AgentDeck icon via Pillow."""
+    """Load the high-DPI AgentDeck icon asset, falling back to a Pillow vector draw."""
     from PIL import Image, ImageDraw
+
+    asset = Path(__file__).resolve().with_name("agentdeck.png")
+    if asset.is_file():
+        try:
+            with Image.open(asset) as src:
+                img = src.convert("RGBA")
+                if img.size != (size, size):
+                    img = img.resize((size, size), Image.Resampling.LANCZOS)
+                return img
+        except Exception:
+            pass
 
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
