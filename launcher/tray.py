@@ -8,11 +8,16 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+import urllib.request
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from server import config
+
+DEFAULT_STARTUP_TIMEOUT = float(os.getenv("CROSSTALK_STARTUP_TIMEOUT") or "90")
 
 _BROWSER_CANDIDATES = (
     Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
@@ -146,6 +151,46 @@ def create_tray_icon_image(size: int = 64):
     return img
 
 
+def is_headless_pythonw() -> bool:
+    """True when launched via pythonw.exe without an attached console."""
+    return Path(sys.executable).name.lower() == "pythonw.exe"
+
+
+def is_server_alive(host: str = "127.0.0.1", port: int = 42917, timeout: float = 1.5) -> bool:
+    """Check whether a local Crosstalk server is already healthy (bypassing system proxies)."""
+    url = f"http://{host}:{port}/api/health"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _log_tray_error(exc: BaseException) -> Path:
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = config.DATA_DIR / "tray.log"
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    entry = f"[{stamp}] {type(exc).__name__}: {exc}\n{traceback.format_exc()}\n"
+    try:
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(entry)
+    except OSError:
+        pass
+    return log_path
+
+
+def _show_error_dialog(title: str, message: str) -> None:
+    if sys.platform != "win32" or not is_headless_pythonw():
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, message, title, 0x10)
+    except Exception:
+        pass
+
+
 class ManagedServer:
     """Runs Uvicorn in a background thread with restart & clean shutdown support."""
 
@@ -155,8 +200,9 @@ class ManagedServer:
         self._lock = threading.Lock()
         self._server: Any = None
         self._thread: threading.Thread | None = None
+        self._start_error: BaseException | None = None
 
-    def start(self, startup_timeout: float = 12.0) -> None:
+    def start(self, startup_timeout: float = DEFAULT_STARTUP_TIMEOUT) -> None:
         import uvicorn
 
         with self._lock:
@@ -166,6 +212,7 @@ class ManagedServer:
                 sys.stdout = open(os.devnull, "w", encoding="utf-8")
             if sys.stderr is None:
                 sys.stderr = open(os.devnull, "w", encoding="utf-8")
+            self._start_error = None
             cfg = uvicorn.Config(
                 "server.app:app",
                 host=self.host,
@@ -177,7 +224,14 @@ class ManagedServer:
             )
             server = uvicorn.Server(cfg)
             server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
-            worker = threading.Thread(target=server.run, name="crosstalk-uvicorn", daemon=True)
+
+            def _serve() -> None:
+                try:
+                    server.run()
+                except BaseException as exc:  # pragma: no cover - surfaced to start()
+                    self._start_error = exc
+
+            worker = threading.Thread(target=_serve, name="crosstalk-uvicorn", daemon=True)
             self._server = server
             self._thread = worker
             worker.start()
@@ -185,9 +239,17 @@ class ManagedServer:
         deadline = time.monotonic() + startup_timeout
         while not server.started:
             if not worker.is_alive():
+                err = self._start_error
+                if err is not None:
+                    raise RuntimeError(
+                        f"Crosstalk server failed to start on {self.host}:{self.port}: {err}"
+                    ) from err
                 raise RuntimeError(f"Crosstalk server failed to start on {self.host}:{self.port}")
             if time.monotonic() > deadline:
-                raise TimeoutError(f"Timed out waiting for Crosstalk server on {self.host}:{self.port}")
+                server.should_exit = True
+                raise TimeoutError(
+                    f"Timed out after {startup_timeout:.0f}s waiting for Crosstalk server on {self.host}:{self.port}"
+                )
             time.sleep(0.05)
 
     def stop(self, timeout: float = 4.0) -> None:
@@ -229,16 +291,27 @@ def _is_toast_enabled(_item: Any = None) -> bool:
 
 def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool = True) -> None:
     """Start local Crosstalk server and attach a Windows system tray icon."""
-    managed = ManagedServer(host=host, port=port)
-    managed.start()
     url = local_ui_url(port)
 
-    if open_on_start:
-        open_web_ui(port, app_mode=True)
+    # If Crosstalk Win is already running on this port, simply open/focus the UI window.
+    if is_server_alive(host, port):
+        if open_on_start:
+            open_web_ui(port, app_mode=True)
+        return
+
+    managed = ManagedServer(host=host, port=port)
 
     try:
         import pystray
     except Exception:
+        try:
+            managed.start()
+        except Exception as exc:
+            log_path = _log_tray_error(exc)
+            _show_error_dialog("Crosstalk Win 启动失败", f"{exc}\n\n日志文件：{log_path}")
+            raise
+        if open_on_start:
+            open_web_ui(port, app_mode=True)
         print(f"Crosstalk Win running at {url} (tray unavailable; press Ctrl+C to stop)", flush=True)
         try:
             while True:
@@ -248,11 +321,17 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
         finally:
             managed.stop()
 
+    ready = threading.Event()
+
+    def _open_when_ready(app_mode: bool) -> None:
+        if ready.wait(timeout=DEFAULT_STARTUP_TIMEOUT):
+            open_web_ui(port, app_mode=app_mode)
+
     def on_open_app(icon: Any, item: Any) -> None:
-        open_web_ui(port, app_mode=True)
+        threading.Thread(target=_open_when_ready, args=(True,), daemon=True).start()
 
     def on_open_browser(icon: Any, item: Any) -> None:
-        open_web_ui(port, app_mode=False)
+        threading.Thread(target=_open_when_ready, args=(False,), daemon=True).start()
 
     def on_copy_url(icon: Any, item: Any) -> None:
         copy_to_clipboard(url)
@@ -261,7 +340,18 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
         _open_rooms_folder()
 
     def on_restart(icon: Any, item: Any) -> None:
-        threading.Thread(target=managed.restart, daemon=True).start()
+        def _do_restart() -> None:
+            ready.clear()
+            try:
+                icon.title = f"Crosstalk Win (Restarting {url}...)"
+                managed.restart()
+                ready.set()
+                icon.title = f"Crosstalk Win ({url})"
+            except Exception as exc:
+                log_path = _log_tray_error(exc)
+                _show_error_dialog("Crosstalk Win 重启失败", f"{exc}\n\n日志文件：{log_path}")
+
+        threading.Thread(target=_do_restart, daemon=True).start()
 
     def on_quit(icon: Any, item: Any) -> None:
         icon.stop()
@@ -280,11 +370,27 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
     icon = pystray.Icon(
         "CrosstalkWin",
         create_tray_icon_image(64),
-        f"Crosstalk Win ({url})",
+        f"Crosstalk Win (Starting {url}...)",
         menu,
     )
+
+    def _setup(tray_icon: Any) -> None:
+        tray_icon.visible = True
+        try:
+            managed.start()
+        except Exception as exc:
+            log_path = _log_tray_error(exc)
+            print(f"chatroom tray failed: {exc} (see {log_path})", file=sys.stderr, flush=True)
+            _show_error_dialog("Crosstalk Win 启动失败", f"{exc}\n\n日志文件：{log_path}")
+            tray_icon.stop()
+            return
+        ready.set()
+        tray_icon.title = f"Crosstalk Win ({url})"
+        if open_on_start:
+            open_web_ui(port, app_mode=True)
+
     try:
-        icon.run()
+        icon.run(setup=_setup)
     finally:
         managed.stop()
 

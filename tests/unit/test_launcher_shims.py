@@ -37,6 +37,15 @@ def test_tray_icon_and_pwa_app_command():
         "--app=http://localhost:42917/",
     ]
     assert tray.build_app_window_command(42917, browser="") is None
+    assert tray.DEFAULT_STARTUP_TIMEOUT >= 60.0
+
+
+def test_run_tray_reuses_already_running_server(monkeypatch):
+    opened: list[tuple[int, bool]] = []
+    monkeypatch.setattr(tray, "is_server_alive", lambda host, port, timeout=1.5: True)
+    monkeypatch.setattr(tray, "open_web_ui", lambda port, app_mode=True: opened.append((port, app_mode)) or True)
+    tray.run_tray(host="127.0.0.1", port=42917, open_on_start=True)
+    assert opened == [(42917, True)]
 
 
 def test_windows_cmd_and_ps1_shims_help():
