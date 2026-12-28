@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { filterMentions, insertMention, mentionAt, parseSlash, transitionUnlock } from '../src/composerHelpers.ts'
+import {
+  activeQuotaProviders, filterMentions, filterQuotaGroups, insertMention, mentionAt, parseSlash, transitionUnlock,
+} from '../src/composerHelpers.ts'
 
 const source = path => readFile(new URL('../src/' + path, import.meta.url), 'utf8')
 
@@ -82,4 +84,30 @@ test('MessageMarkdown SVG sanitizer blocks control-char hrefs, animation tags, a
   assert.match(md, /replace\(\/\[\\u0000-\\u0020\]\+\/g/)
   assert.match(md, /startsWith\('#'\)/)
   assert.match(md, /\^https\?:\\\/\\\//i)
+})
+
+test('quota panel filters strictly to joined room platforms and matching Antigravity model groups', () => {
+  assert.deepEqual(activeQuotaProviders([]), [])
+  assert.deepEqual(activeQuotaProviders([{ platform: 'antigravity', provider: null }]), ['antigravity'])
+  assert.deepEqual(
+    activeQuotaProviders([
+      { platform: 'codex', provider: null },
+      { platform: 'antigravity', provider: null },
+      { platform: 'other', provider: null },
+    ]),
+    ['antigravity', 'codex'],
+  )
+  const groups = [{ name: 'Gemini Models' }, { name: 'Claude and GPT models' }]
+  assert.deepEqual(
+    filterQuotaGroups(groups, [{ platform: 'antigravity', provider: null, model: 'Gemini 4 Neon', handle: 'Gemini' }], false),
+    [{ name: 'Gemini Models' }],
+  )
+  assert.deepEqual(
+    filterQuotaGroups(groups, [{ platform: 'antigravity', provider: null, model: 'Claude Opus 5.5', handle: 'Opus' }], false),
+    [{ name: 'Claude and GPT models' }],
+  )
+  assert.deepEqual(
+    filterQuotaGroups(groups, [{ platform: 'antigravity', provider: null, model: 'Gemini 4 Neon', handle: 'Gemini' }], true),
+    groups,
+  )
 })

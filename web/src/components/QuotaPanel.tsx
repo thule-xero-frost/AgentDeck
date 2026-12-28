@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api.ts'
+import { activeQuotaProviders, filterQuotaGroups } from '../composerHelpers.ts'
 import type { Language } from '../i18n.ts'
-import type { Quota } from '../types.ts'
+import type { Member, Quota } from '../types.ts'
 
 function percent(value: unknown) {
   const data = value as Record<string, unknown> | undefined
@@ -62,12 +63,13 @@ function GaugeRow({ name, limits, expanded, language, emptyHint }: {
   </div>
 }
 
-function Gauge({ name, quota, expanded, language, emptyHint }: {
-  name: string; quota: Quota[keyof Quota]; expanded: boolean; language: Language; emptyHint?: string
+function Gauge({ name, provider, quota, members, expanded, language, emptyHint }: {
+  name: string; provider: keyof Quota; quota: Quota[keyof Quota]; members: Member[]; expanded: boolean; language: Language; emptyHint?: string
 }) {
   const limits = (quota?.rate_limits ?? quota ?? {}) as Record<string, unknown>
-  const groups = Array.isArray(limits.groups) ? (limits.groups as Array<Record<string, unknown>>) : []
-  if (groups.length > 1) {
+  const rawGroups = Array.isArray(limits.groups) ? (limits.groups as Array<Record<string, unknown>>) : []
+  const groups = provider === 'antigravity' ? filterQuotaGroups(rawGroups, members, expanded) : rawGroups
+  if (groups.length >= 1) {
     return <>
       {groups.map((group, idx) => <GaugeRow
         key={String(group.name ?? idx)}
@@ -82,7 +84,7 @@ function Gauge({ name, quota, expanded, language, emptyHint }: {
   return <GaugeRow name={name} limits={limits} expanded={expanded} language={language} emptyHint={emptyHint} />
 }
 
-export function QuotaPanel({ language }: { language: Language }) {
+export function QuotaPanel({ language, members }: { language: Language; members: Member[] }) {
   const zh = language === 'zh'
   const [quota, setQuota] = useState<Quota>()
   const [expanded, setExpanded] = useState(false)
@@ -98,22 +100,28 @@ export function QuotaPanel({ language }: { language: Language }) {
       .finally(() => { if (active) setLoading(false) })
     return () => { active = false }
   }, [attempt])
-  const names = { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude Code' }
+  const names: Record<keyof Quota, string> = { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude Code' }
   const hints: Record<keyof Quota, string> = {
     antigravity: zh ? '需安装并登录 agy CLI（agy usage --json）' : 'Install and sign in to agy CLI',
     codex: zh ? '自动读取本地 ~/.codex/sessions 额度事件' : 'Reads local ~/.codex/sessions token_count events',
     claude: zh ? '需安装 Claude Code Hook 或运行 report_usage.py 上报' : 'Reported by Claude Code hook or report_usage.py',
   }
+  const joined = activeQuotaProviders(members)
+  const visibleKeys: (keyof Quota)[] = expanded ? (['antigravity', 'codex', 'claude'] as const) : joined
   return <section>
     <div className="toolbar">
-      <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
+        title={zh ? '默认仅显示房间内已加入助手的平台额度；点击可展开查看全部' : 'Shows quotas for joined agents; click to toggle all'}>
         {zh ? '已用配额' : 'Quota used'} {expanded ? '−' : '+'}
       </button>
       <button disabled={loading} aria-label={zh ? '刷新配额' : 'Refresh quota'}
         onClick={() => setAttempt(attempt + 1)}>{loading ? '…' : '↻'}</button>
     </div>
     {failed && <small role="alert">{zh ? '配额不可用' : 'Quota unavailable'}</small>}
-    {quota && (Object.keys(names) as (keyof Quota)[]).map(key =>
-      <Gauge key={key} name={names[key]} quota={quota[key]} emptyHint={hints[key]} {...{ expanded, language }} />)}
+    {!expanded && !visibleKeys.length && !failed && (
+      <small>{zh ? '加入助手后显示对应平台额度' : 'Join an agent to view its quota'}</small>
+    )}
+    {quota && visibleKeys.map(key =>
+      <Gauge key={key} provider={key} name={names[key]} quota={quota[key]} members={members} emptyHint={hints[key]} {...{ expanded, language }} />)}
   </section>
 }

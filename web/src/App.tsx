@@ -543,7 +543,7 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
       </section>
       <Members language={language} members={members.items} invite={() => open('invite')} />
       {members.failed && <PanelStatus language={language} {...members} />}
-      <QuotaPanel language={language} />
+      <QuotaPanel language={language} members={members.items} />
       <footer className="stack">
         <div className="file-list auth-pill">
           <button className="metric" onClick={() => open('auth')}>{auth.unlocked ? 'RAM · ' : '◇ '}{label}</button>
