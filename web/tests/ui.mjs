@@ -4,6 +4,10 @@ import { readFile } from 'node:fs/promises'
 import {
   activeQuotaProviders, filterMentions, filterQuotaGroups, insertMention, mentionAt, parseSlash, transitionUnlock,
 } from '../src/composerHelpers.ts'
+import {
+  applyAckUpdates, catchUpMessages, createReconnectController, formatWorkflowHash,
+  mergeMessages, parseWorkflowHash, rebaseTaskDraft, resolveRoomFilePath, selectWorkflow,
+} from '../src/liveHelpers.ts'
 
 const source = path => readFile(new URL('../src/' + path, import.meta.url), 'utf8')
 
@@ -110,5 +114,145 @@ test('quota panel filters strictly to joined room platforms and matching Antigra
   assert.deepEqual(
     filterQuotaGroups(groups, [{ platform: 'antigravity', provider: null, model: 'Gemini 4 Neon', handle: 'Gemini' }], true),
     groups,
+  )
+})
+
+test('reconnect controller runs independent catch-up even if live events arrive immediately on open', async () => {
+  let activeStream
+  let timers = []
+  let reconnects = 0
+  const states = []
+  const received = []
+  const controller = createReconnectController({
+    connect: (onEvent, onError, onOpen) => {
+      const s = { onEvent, onError, onOpen, closed: false }
+      activeStream = s
+      return () => { s.closed = true }
+    },
+    onEvent: e => received.push(e),
+    onReconnect: () => { reconnects++ },
+    onStateChange: s => states.push(s),
+    setTimeoutFn: (fn, ms) => { timers.push({ fn, ms }); return timers.length },
+    clearTimeoutFn: () => {},
+  })
+
+  // Initial open should NOT trigger reconnect catch-up.
+  activeStream.onOpen()
+  assert.equal(reconnects, 0)
+
+  // Disconnect -> stays reconnecting while hung (no 2s timer clearing it).
+  activeStream.onError()
+  assert.deepEqual(states, [true])
+  assert.equal(timers.length, 1)
+  timers.shift().fn()
+  // Connection is open attempt still hanging: must remain reconnecting=true.
+  assert.deepEqual(states, [true])
+
+  // Reconnect succeeds and a live event arrives in the same tick right after open.
+  activeStream.onOpen()
+  activeStream.onEvent({ type: 'human_alert', seq: 999 })
+  assert.equal(reconnects, 1)
+  assert.deepEqual(states, [true, false])
+  assert.equal(received.length, 1)
+
+  // Now verify 250-message gap catch-up with interleaved room seqs + immediate live seq 552.
+  const makeMsg = seq => ({
+    seq, room_id: 1, sender_role: 'agent', sender_id: 'a', sender_handle: 'Alice',
+    content: 'msg #' + seq, created_at: '2026-12-29T00:00:00Z', edited_at: null, deleted_at: null,
+    reply_to_seq: null, kind: 'text', mentions: [], mentions_meta: [], media_items: [], file_refs: [],
+    pinned: false, pinned_by: null, pinned_at: null, acks: [],
+  })
+  const beforeDisconnect = Array.from({ length: 50 }, (_, i) => makeMsg(i + 1))
+  // 250 messages in this room with step=2 (interleaved with another room) -> seq 52..550
+  const missed = Array.from({ length: 250 }, (_, i) => makeMsg(52 + i * 2))
+  const liveMsg = makeMsg(552)
+  const startSeq = beforeDisconnect.at(-1).seq
+  // Simulate liveMsg arriving before catch-up resolves.
+  let current = mergeMessages(beforeDisconnect, [liveMsg])
+  const fetched = await catchUpMessages(
+    async (since, limit) => missed.filter(m => m.seq > since).slice(0, limit),
+    startSeq,
+    { pageSize: 100 },
+  )
+  current = mergeMessages(current, fetched)
+  assert.equal(current.length, 301)
+  assert.equal(current[0].seq, 1)
+  assert.equal(current.at(-1).seq, 552)
+  assert.equal(new Set(current.map(m => m.seq)).size, 301)
+  for (let i = 1; i < current.length; i++) assert.ok(current[i].seq > current[i - 1].seq)
+
+  // Cancellation on room switch drops stale pages.
+  let cancelled = false
+  const dropped = await catchUpMessages(async () => {
+    cancelled = true
+    return [makeMsg(999)]
+  }, 1, { isCancelled: () => cancelled })
+  assert.deepEqual(dropped, [])
+  controller.stop()
+})
+
+test('selectWorkflow chooses by workflow ID before comparing version and applyAckUpdates patches receipts', () => {
+  const oldDone = { id: 1, version: 11, status: 'completed', phase: 'completed' }
+  const freshActive = { id: 2, version: 1, status: 'active', phase: 'independent_analysis' }
+  // New workflow #2 v1 must NOT be blocked by older workflow #1 v11.
+  assert.equal(selectWorkflow([freshActive, oldDone], null, oldDone)?.id, 2)
+  assert.equal(selectWorkflow([freshActive, oldDone], 1, freshActive)?.id, 1)
+  // Within the same ID, stale v1 must not overwrite newer v2.
+  const newerSame = { ...freshActive, version: 2 }
+  assert.equal(selectWorkflow([freshActive], 2, newerSame)?.version, 2)
+
+  const msgs = [{ seq: 10, acks: [{ seq: 10, conv_id: 'b', status: 'pending' }] }]
+  const updated = applyAckUpdates(msgs, [{ seq: 10, acks: [{ seq: 10, conv_id: 'b', status: 'acked' }] }])
+  assert.equal(updated[0].acks[0].status, 'acked')
+})
+
+test('invite prompt supports dynamic server port while keeping default port 42917', async () => {
+  const { buildInvitePrompt } = await import('../src/invitePrompt.ts')
+  const custom = buildInvitePrompt({
+    room: 'demo', platform: 'codex', handle: 'Dev', mode: 'powershell', serverUrl: 'http://localhost:51234',
+  })
+  assert.match(custom, /\$env:AGENTDECK_URL = 'http:\/\/localhost:51234'/)
+  assert.throws(() => buildInvitePrompt({
+    room: 'demo', platform: 'codex', handle: 'Dev', mode: 'powershell', serverUrl: "http://localhost:42917'; calc",
+  }))
+})
+
+test('422 error formatting preserves field loc while never echoing submitted secrets', async ctx => {
+  const { api, ApiError } = await import('../src/api.ts')
+  ctx.mock.method(globalThis, 'fetch', async () => Response.json({
+    detail: [{ loc: ['body', 'content'], msg: 'String should have at most 4000 characters', input: 'SECRET_INPUT_VALUE' }],
+  }, { status: 422 }))
+  await assert.rejects(api.sendAgent('general', { conv_id: 'a', handle: 'Alice', content: 'x' }), err =>
+    err instanceof ApiError
+    && err.status === 422
+    && err.message === 'content: String should have at most 4000 characters'
+    && !err.message.includes('SECRET_INPUT_VALUE'))
+})
+
+test('rebaseTaskDraft preserves user edits without reverting others completed status or owner', () => {
+  const initial = {
+    title: 'Audit', description: '', status: 'todo', priority: 'high',
+    assigneeSel: '', seq: '', filePath: '', due: '', order: '0',
+  }
+  const userDraft = { ...initial, description: 'Added review notes' }
+  const latestServer = { ...initial, status: 'done', assigneeSel: 'member:b' }
+  const merged = rebaseTaskDraft(userDraft, initial, latestServer)
+  assert.equal(merged.description, 'Added review notes')
+  assert.equal(merged.status, 'done')
+  assert.equal(merged.assigneeSel, 'member:b')
+})
+
+test('workflow hash includes room slug and resolveRoomFilePath expands relative room files', () => {
+  const hash = formatWorkflowHash('release-ops', 7)
+  assert.equal(hash, '#room/release-ops/workflow/7')
+  assert.deepEqual(parseWorkflowHash(hash), { slug: 'release-ops', wfId: 7 })
+  assert.deepEqual(parseWorkflowHash('#workflow-3'), { wfId: 3 })
+  assert.equal(
+    resolveRoomFilePath({ slug: 'general', collab_dir: 'D:\\rooms\\general' }, 'final_report.md'),
+    'D:\\rooms\\general\\final_report.md',
+  )
+  assert.equal(
+    resolveRoomFilePath({ slug: 'general', collab_dir: 'D:\\rooms\\general' }, 'D:\\other\\a.md'),
+    'D:\\other\\a.md',
   )
 })

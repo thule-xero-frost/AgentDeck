@@ -5,12 +5,11 @@ from __future__ import annotations
 import asyncio
 import ntpath
 import re
-import shutil
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, UploadFile
 
-from .. import config, schemas
+from .. import config, db, schemas
 from ..services import message_service as service
 from . import get_room
 from .auth import authorize_send, local_context, reject_strict_token
@@ -78,28 +77,78 @@ def toggle_pin(request: Request, seq: int = Path(..., gt=0, le=MAX_SEQ),
         raise HTTPException(404, "Message not found") from exc
 
 
+@router.post("/rooms/{slug}/messages/{seq}/retry-delivery", response_model=list[schemas.MessageAck])
+def retry_delivery(seq: int = Path(..., gt=0, le=MAX_SEQ),
+                   body: schemas.RetryDeliveryRequest | None = None,
+                   room: dict = Depends(get_room), loop=Depends(_server_loop)):
+    try:
+        return service.retry_delivery(room["id"], seq, body.conv_id if body else None, loop)
+    except LookupError as exc:
+        raise HTTPException(404, "Message not found") from exc
+
+
 @router.post("/rooms/{slug}/upload", response_model=schemas.FileItem)
 def upload(file: UploadFile, room: dict = Depends(get_room)):
     root = workspace(room, uploads=True)
-    name = ntpath.basename(file.filename or "")
-    name = re.sub(r"[^\w. -]", "_", name).strip(" .") or "upload"
-    stem, ext = ntpath.splitext(name)
-    name = f"{uuid4().hex}-{stem[:80]}{ext[:16]}"
+    raw_name = ntpath.basename(file.filename or "")
+    original_name = re.sub(r"[\x00-\x1f/\\]+", "_", raw_name).strip(" .")[:180] or "upload"
+    safe_name = re.sub(r"[^\w. -]", "_", original_name).strip(" .") or "upload"
+    stem, ext = ntpath.splitext(safe_name)
+    clean_stem = stem[:80].rstrip(" .") or "upload"
+    clean_ext = ext[:16].rstrip(" .") if ext else ""
+    name = f"{uuid4().hex}-{clean_stem}{clean_ext}"
     kind = config.classify_media_ext(name)
     folder = "media" if kind in ("image", "video") else "files"
     directory = safe_child(root, root / folder)
     directory.mkdir(exist_ok=True)
     path = safe_child(root, directory / name)
-    # Preserve the uploaded bytes, including non-UTF-8 media.
-    with path.open("xb") as target:
-        try:
-            shutil.copyfileobj(file.file, target)
-            size = target.tell()
-        except OSError:
-            target.close()
-            path.unlink(missing_ok=True)
-            raise
-    return {"name": name, "path": str(path), "kind": kind, "size": size}
+    max_bytes = config.MAX_UPLOAD_BYTES
+    size = 0
+    too_large = False
+    # Stream chunks with actual byte accounting; close before unlink for Windows file-lock safety.
+    try:
+        with path.open("xb") as target:
+            while True:
+                chunk = file.file.read(65536)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > max_bytes:
+                    too_large = True
+                    break
+                target.write(chunk)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    if too_large:
+        path.unlink(missing_ok=True)
+        raise HTTPException(
+            413,
+            f"File exceeds maximum upload size ({max_bytes} bytes)",
+        )
+    with db.db_session(write=True) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO uploaded_files(path,room_id,original_name,size,created_at) "
+            "VALUES(?,?,?,?,?)",
+            (str(path), room["id"], original_name, size, db.now_iso()),
+        )
+    return {"name": name, "original_name": original_name, "path": str(path), "kind": kind, "size": size}
+
+
+@router.get("/rooms/{slug}/turn-limits")
+def turn_limits(room: dict = Depends(get_room)):
+    return service.list_turn_limits(room["id"])
+
+
+@router.post("/rooms/{slug}/turn-limit/resolve")
+def resolve_turn_limit(body: schemas.TurnLimitResolve, room: dict = Depends(get_room),
+                       loop=Depends(_server_loop)):
+    try:
+        return service.resolve_turn_limit(
+            room["id"], body.chain_key, body.action, body.extra_turns, loop,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, "Turn limit record not found") from exc
 
 
 @router.get("/rooms/{slug}/search", response_model=list[schemas.SearchResult])

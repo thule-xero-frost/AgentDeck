@@ -42,6 +42,8 @@ def health():
         "commit": status["current_commit_short"],
         "boot_id": update_service.get_boot_id(),
         "run_mode": update_service.get_run_mode(),
+        "max_upload_bytes": config.MAX_UPLOAD_BYTES,
+        "agent_pingpong_max_turns": config.AGENT_PINGPONG_MAX_TURNS,
     }
 
 

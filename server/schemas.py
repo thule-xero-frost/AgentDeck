@@ -116,6 +116,7 @@ class FileRef(Payload):
 
 class FileItem(Payload):
     name: str
+    original_name: str | None = None
     path: PathText
     kind: Literal["image", "video", "audio", "file"]
     size: int = Field(ge=0)
@@ -157,11 +158,29 @@ class AgentMessage(MessageInput):
 class MediaItem(Payload):
     path: PathText
     kind: Literal["image", "video", "audio", "file"]
+    original_name: str | None = None
 
 
 class Mention(Payload):
     handle: str
     conv_id: str
+
+
+class MessageAck(Payload):
+    seq: Seq
+    room_id: Seq | None = None
+    conv_id: str
+    target_handle: str | None = None
+    status: Literal["pending", "delivered", "acked"]
+    delivered_at: Timestamp | None = None
+    acked_at: Timestamp | None = None
+    retry_count: int = Field(default=0, ge=0)
+    last_error: str | None = None
+    batch_max_seq: Seq | None = None
+
+
+class RetryDeliveryRequest(Payload):
+    conv_id: Name | None = None
 
 
 class Message(Payload):
@@ -183,6 +202,7 @@ class Message(Payload):
     pinned: bool
     pinned_by: str | None
     pinned_at: Timestamp | None
+    acks: list[MessageAck] = Field(default_factory=list)
 
 
 class SearchResult(Message):
@@ -209,11 +229,21 @@ class AgentRegister(Payload):
     host_id: Name | None = None
 
 
+class TurnLimitResolve(Payload):
+    chain_key: Name
+    action: Literal["continue", "stop"]
+    extra_turns: int | None = Field(default=None, ge=1, le=50)
+
+
 class AgentStatus(Payload):
     status: Name
     context_used: int | None = Field(default=None, ge=0)
     context_limit: Seq | None = None
     context_percent: float | None = Field(default=None, ge=0, le=100)
+    approval_client: Name | None = None
+    approval_task: str | None = Field(default=None, max_length=500)
+    approval_hint: str | None = Field(default=None, max_length=500)
+    approval_kind: Literal["client_auth", "room_confirm"] | None = None
 
 
 class Agent(AgentRegister, AgentStatus):
@@ -258,6 +288,7 @@ class TaskWrite(Payload):
     status: Name = "todo"
     priority: int = 0
     assignee: str | None = None
+    assignee_id: str | None = None
     source_seq: Seq | None = None
     file_path: PathText | None = None
     sort_order: int = 0
@@ -265,6 +296,7 @@ class TaskWrite(Payload):
 
 
 class Task(TaskWrite, RoomRecord):
+    version: Seq = 1
     creator_role: Role
     creator_id: str
 
@@ -275,6 +307,8 @@ class WorkflowCreate(Payload):
     participants: list[Name]
     template: str | None = None
     target_passes: Seq = 1
+    blind_independent: bool = True
+    allow_vote_only: bool = False
 
 
 class Workflow(WorkflowCreate, RoomRecord):
@@ -285,6 +319,7 @@ class Workflow(WorkflowCreate, RoomRecord):
     clean_passes: int
     consensus: str | None
     consensus_file: str | None
+    consensus_message_seq: Seq | None = None
     created_by: str | None
 
 

@@ -39,10 +39,37 @@ export interface FileRef {
 export interface MediaItem {
   path: string
   kind: 'image' | 'video' | 'audio' | 'file'
+  original_name?: string | null
 }
 export interface FileItem extends MediaItem {
   name: string
   size: number
+}
+export interface RoomScope {
+  collab_dir: string
+  uploads_dir: string
+  categories: {
+    shared: (FileItem & { source: 'shared' })[]
+    artifacts: (FileItem & { rel_path?: string; source: 'artifact' })[]
+    referenced: {
+      path: string
+      name: string
+      kind: FileItem['kind']
+      exists: boolean
+      message_seq: number
+      source: 'referenced'
+    }[]
+  }
+}
+export interface TurnLimit {
+  room_id?: number
+  chain_key: string
+  turn_count: number
+  max_turns: number
+  last_seq?: number | null
+  seq?: number | null
+  paused: boolean
+  target_handle?: string | null
 }
 export interface FileContent {
   path: string
@@ -70,6 +97,9 @@ export interface MessageAck {
   status: 'pending' | 'delivered' | 'acked'
   delivered_at: Timestamp | null
   acked_at: Timestamp | null
+  retry_count?: number
+  last_error?: string | null
+  batch_max_seq?: number | null
 }
 export interface Message {
   seq: number
@@ -137,6 +167,10 @@ export interface Agent extends AgentIdentity, AgentProfile, ContextUsage {
   heartbeat_at: Timestamp | null
   status_updated_at: Timestamp | null
   context_updated_at: Timestamp | null
+  approval_client?: string | null
+  approval_task?: string | null
+  approval_hint?: string | null
+  approval_kind?: 'client_auth' | 'room_confirm' | null
 }
 export interface Member extends Agent {
   joined_at: Timestamp
@@ -180,14 +214,23 @@ interface TaskFields {
   status: TaskStatus
   priority: Priority
   assignee: string | null
+  assignee_id?: string | null
   source_seq: number | null
   file_path: string | null
   sort_order: number
   due_at: Timestamp | null
 }
-export interface Task extends RoomRecord, Creator, TaskFields {}
-export type TaskPatch = Partial<TaskFields>
+export interface Task extends RoomRecord, Creator, TaskFields {
+  version?: number
+}
+export type TaskPatch = Partial<TaskFields> & { version?: number }
 export type TaskCreate = TaskPatch & { title: string; conv_id?: string | null }
+export interface TaskClaim {
+  conv_id?: string | null
+  assignee?: string | null
+  assignee_id?: string | null
+  version?: number
+}
 
 type ActiveState = 'active' | 'paused' | 'cancelled'
 type ReviewPhase = 'independent_analysis' | 'serial_consensus'
@@ -199,6 +242,8 @@ export interface WorkflowCreate {
   template?: string | null
   target_passes?: number
   consensus_file?: string | null
+  blind_independent?: boolean
+  allow_vote_only?: boolean
   conv_id?: string | null
 }
 export interface WorkflowPatch {
@@ -209,6 +254,9 @@ export interface WorkflowPatch {
   target_passes?: number
   consensus?: string | null
   consensus_file?: string | null
+  consensus_message_seq?: number | null
+  blind_independent?: boolean
+  allow_vote_only?: boolean
 }
 export type WorkflowAdvance = { version: number; notify?: boolean }
 export interface WorkflowSubmit extends WorkflowAdvance {
@@ -229,8 +277,22 @@ export interface WorkflowSubmission {
   message_seq: number | null
   artifact_path: string | null
   verdict: Verdict | null
+  hidden?: boolean
 }
-export interface Workflow extends RoomRecord, Required<Omit<WorkflowCreate, 'conv_id'>> {
+export interface WorkflowRevision {
+  id: number
+  workflow_id: number
+  conv_id: string
+  phase: ReviewPhase
+  workflow_version: number
+  content: string
+  message_seq: number | null
+  artifact_path: string | null
+  verdict: Verdict | null
+  submitted_at: Timestamp
+  hidden?: boolean
+}
+export interface Workflow extends RoomRecord, Required<Omit<WorkflowCreate, 'conv_id' | 'blind_independent' | 'allow_vote_only'>> {
   version: number
   phase: ReviewPhase | 'completed'
   status: ActiveState | 'completed'
@@ -238,8 +300,13 @@ export interface Workflow extends RoomRecord, Required<Omit<WorkflowCreate, 'con
   current_turn: string | null
   clean_passes: number
   consensus: string | null
+  consensus_message_seq?: number | null
+  blind_independent?: boolean
+  allow_vote_only?: boolean
+  submissions_hidden?: boolean
   created_by: string | null
   submissions: WorkflowSubmission[]
+  revisions?: WorkflowRevision[]
 }
 export interface RoomExport {
   room: Room
@@ -247,7 +314,8 @@ export interface RoomExport {
   board: BoardItem[]
   // The export serializes the database priority directly.
   tasks: (Omit<Task, 'priority'> & { priority: number })[]
-  workflow: Omit<Workflow, 'current_turn' | 'submissions'> | null
+  workflow: Omit<Workflow, 'current_turn' | 'submissions' | 'revisions'> | null
+  workflows?: Workflow[]
   messages: Message[]
 }
 
@@ -334,6 +402,8 @@ export type Health = {
   commit?: string | null
   boot_id?: string
   run_mode?: string
+  max_upload_bytes?: number
+  agent_pingpong_max_turns?: number
 }
 export type UpdateState =
   | 'idle'
@@ -429,6 +499,8 @@ export interface Quota {
 
 export type ServerEvent =
   | { type: 'message' | 'pin'; message: Message }
+  | { type: 'acks_updated'; room_id: number; updates: { seq: number; acks: MessageAck[] }[] }
+  | { type: 'turn_limit'; room_id: number; chain_key: string; turn_count: number; max_turns: number; seq?: number | null; paused: boolean; target_handle?: string | null; action?: 'continue' | 'stop' }
   | { type: 'human_alert'; seq: number }
   | { type: 'alerts_updated'; alert_id: number; all?: never }
   | { type: 'alerts_updated'; all: true; alert_id?: never }

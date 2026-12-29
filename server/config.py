@@ -58,6 +58,8 @@ ROOMS_DIR = Path(
 WEB_DIST_DIR = PROJECT_ROOT / "web" / "dist"
 MAX_MESSAGE_CHARS = 4000
 DEFAULT_BOARD_MAX_CHARS = 600
+MAX_UPLOAD_BYTES = max(1024, int(os.environ.get("AGENTDECK_MAX_UPLOAD_BYTES") or str(25 * 1024 * 1024)))
+AGENT_PINGPONG_MAX_TURNS = max(2, int(os.environ.get("AGENTDECK_PINGPONG_MAX_TURNS") or "8"))
 DEFAULT_SETTINGS = {
     "auth_mode": "strict",
     "unlock_ttl_minutes": 30,

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { api } from '../api.ts'
+import { api, ApiError } from '../api.ts'
 import { t, type Language } from '../i18n.ts'
 import { parseCSV, parseDiff } from '../markdown.ts'
 import type { FileContent, Message } from '../types.ts'
@@ -7,7 +7,7 @@ import { PanelStatus, useRoomList } from './BoardBar.tsx'
 import { FileActions, MediaPreview, mediaKind, MessageItem, type MessageItemProps } from './MessageItem.tsx'
 import { MessageMarkdown } from './MessageMarkdown.tsx'
 
-type FileView = { mode: 'file'; path: string; line?: number | null; endLine?: number | null }
+type FileView = { mode: 'file'; path: string; displayName?: string | null; line?: number | null; endLine?: number | null }
 type PinsView = { mode: 'pinned'; refreshKey?: number } & Omit<MessageItemProps, 'message' | 'replyTo'>
 export type PreviewDrawerProps = { language: Language; onClose: () => void } & (FileView | PinsView)
 
@@ -117,22 +117,89 @@ function RenderFile({ file, language, line, endLine }: Pick<FileView, 'line' | '
   </>
 }
 
+function ExternalFileFallback({ path, reason, isPdf, language }: {
+  path: string; reason: string; isPdf: boolean; language: Language
+}) {
+  const zh = language === 'zh'
+  const [opening, setOpening] = useState(false)
+  const [openError, setOpenError] = useState<string | null>(null)
+  async function openExternal() {
+    setOpening(true)
+    setOpenError(null)
+    try {
+      const res = await api.open({ path })
+      if (!res.ok) setOpenError(zh ? '系统应用未能打开该文件，请检查路径或权限。' : 'System app could not open this file.')
+    } catch (err) {
+      setOpenError(err instanceof Error ? err.message : (zh ? '打开失败' : 'Failed to open file'))
+    } finally {
+      setOpening(false)
+    }
+  }
+  return <div className="board-item stack" role="status">
+    <strong>{isPdf ? (zh ? 'PDF 文档暂不支持页内文本预览' : 'Inline PDF preview unavailable') : (zh ? '无法以文本方式预览此文件' : 'Cannot preview file as text')}</strong>
+    <small>{reason}</small>
+    <div className="file-list">
+      <button type="button" className="primary" disabled={opening} onClick={() => void openExternal()}>
+        {opening ? (zh ? '正在打开…' : 'Opening…') : (zh ? '用系统应用打开' : 'Open with system app')}
+      </button>
+      <button type="button" disabled={opening} onClick={() => void api.reveal({ path }).catch(() => {})}>
+        {t(language, 'reveal')}
+      </button>
+    </div>
+    {openError && <small role="alert" style={{ color: 'var(--danger)' }}>{openError}</small>}
+  </div>
+}
+
 function FileBody(props: FileView & { language: Language }) {
   const { path, language } = props
+  const zh = language === 'zh'
+  const isPdf = /\.pdf$/i.test(path)
   const [file, setFile] = useState<FileContent>()
+  const [errorReason, setErrorReason] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
   const [attempt, setAttempt] = useState(0)
   useEffect(() => {
-    if (mediaKind(path)) return
+    if (mediaKind(path) || isPdf) return
     let active = true
     setFailed(false)
+    setErrorReason(null)
     api.fileContent(path).then(
       value => { if (active) setFile(value) },
-      () => { if (active) setFailed(true) },
+      err => {
+        if (!active) return
+        setFailed(true)
+        if (err instanceof ApiError) {
+          if (err.status === 415) {
+            setErrorReason(zh
+              ? `该文件为非文本/二进制格式（415：${err.message}），请使用系统应用打开。`
+              : `Binary or unsupported text format (415: ${err.message}). Open with your system app.`)
+          } else {
+            setErrorReason(`HTTP ${err.status}: ${err.message}`)
+          }
+        } else {
+          setErrorReason(zh ? '读取文件失败，请检查文件是否存在或权限是否受限。' : 'Could not read file.')
+        }
+      },
     )
     return () => { active = false }
-  }, [path, attempt])
+  }, [path, attempt, isPdf, zh])
   if (mediaKind(path)) return <MediaPreview path={path} language={language} />
+  if (isPdf) {
+    return <ExternalFileFallback
+      path={path}
+      isPdf
+      language={language}
+      reason={zh
+        ? 'PDF 属于二进制文档，直接文本读取会返回 415。请点击下方按钮调用默认 PDF 阅读器打开。'
+        : 'PDF documents are binary files and cannot be read as plain text. Use the button below to open in your default viewer.'}
+    />
+  }
+  if (failed && errorReason) {
+    return <div className="stack">
+      <ExternalFileFallback path={path} isPdf={false} language={language} reason={errorReason} />
+      <button type="button" onClick={() => setAttempt(attempt + 1)}>{t(language, 'retry')}</button>
+    </div>
+  }
   if (!file) return <PanelStatus language={language} failed={failed} loading={!failed} reload={() => setAttempt(attempt + 1)} />
   return <RenderFile {...props} file={file} />
 }
@@ -142,7 +209,7 @@ export function PreviewDrawer(props: PreviewDrawerProps) {
   const fullTitle = props.mode === 'pinned' ? (language === 'zh' ? '置顶消息' : 'Pinned messages') : props.path
   const shortTitle = props.mode === 'pinned'
     ? fullTitle
-    : (props.path.split(/[\\/]/).filter(Boolean).pop() || props.path)
+    : (props.displayName || props.path.split(/[\\/]/).filter(Boolean).pop() || props.path)
   const key = props.mode === 'pinned' ? props.slug : JSON.stringify([props.path, props.line, props.endLine])
   return <aside className="preview-drawer" aria-label={fullTitle} onKeyDown={e => { if (e.key === 'Escape') onClose() }}>
     <header className="panel-header">

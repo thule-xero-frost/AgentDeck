@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import socket
 import sqlite3
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import AliasChoices, Field
 
 from .. import config, db, schemas
 from ..events import broker
-from ..services import quota_service
+from ..services import codex_queue, quota_service
 from . import get_room
 from .messages import _server_loop
 
@@ -194,6 +195,9 @@ def _report(body: Status | Context) -> dict:
     now = db.now_iso()
     if "status" in fields:
         fields["status_updated_at"] = now
+        if fields["status"] != "waiting_approval":
+            for key in ("approval_client", "approval_task", "approval_hint", "approval_kind"):
+                fields.setdefault(key, None)
     with db.db_session(write=True) as conn:
         agent = _agent(conn, body.conv_id)
         if any(key.startswith("context_") for key in fields):
@@ -222,7 +226,8 @@ def context(body: Context):
 
 
 @router.get("/agents/{conv_id}/unread")
-def unread(conv_id: str, room: str | None = None, limit: int = Query(15, ge=1, le=500)):
+def unread(conv_id: str, room: str | None = None, limit: int = Query(15, ge=1, le=500),
+           order: Literal["latest", "oldest"] = Query("latest")):
     with db.db_session() as conn:
         _agent(conn, conv_id)
         source = (
@@ -231,25 +236,37 @@ def unread(conv_id: str, room: str | None = None, limit: int = Query(15, ge=1, l
             "AND m.deleted_at IS NULL AND r.archived_at IS NULL AND (? IS NULL OR r.slug=?)"
         )
         args = (conv_id, room, room)
-        rows = [db.serialize_message(row) for row in conn.execute(
-            "SELECT m.*,r.slug AS room_slug" + source + " ORDER BY m.seq DESC LIMIT ?",
+        direction = "ASC" if order == "oldest" else "DESC"
+        raw_rows = conn.execute(
+            f"SELECT m.*,r.slug AS room_slug{source} ORDER BY m.seq {direction} LIMIT ?",
             (*args, limit),
-        )]
+        ).fetchall()
+        acks_map = db.fetch_message_acks(conn, [row["seq"] for row in raw_rows])
+        rows = [db.serialize_message(row, acks_map.get(row["seq"], [])) for row in raw_rows]
         omitted = None
         if len(rows) == limit:
-            count, first, last = conn.execute(
-                "SELECT count(*),min(m.seq),max(m.seq)" + source + " AND m.seq<?",
-                (*args, rows[-1]["seq"]),
-            ).fetchone()
+            if order == "oldest":
+                count, first, last = conn.execute(
+                    "SELECT count(*),min(m.seq),max(m.seq)" + source + " AND m.seq>?",
+                    (*args, rows[-1]["seq"]),
+                ).fetchone()
+            else:
+                count, first, last = conn.execute(
+                    "SELECT count(*),min(m.seq),max(m.seq)" + source + " AND m.seq<?",
+                    (*args, rows[-1]["seq"]),
+                ).fetchone()
             if count:
                 omitted = {"count": count, "from_seq": first, "to_seq": last}
-    return {"messages": rows[::-1], "omitted": omitted}
+    messages = rows if order == "oldest" else rows[::-1]
+    return {"messages": messages, "omitted": omitted}
 
 
 @router.post("/agents/{conv_id}/ack")
 def ack(conv_id: str, body: Ack, request: Request, loop=Depends(_server_loop)):
     if body.conv_id is not None and body.conv_id != conv_id:
         raise HTTPException(400, "Conversation mismatch")
+    acks_map: dict[int, list[dict]] = {}
+    has_remaining_pending = False
     with db.db_session(write=True) as conn:
         agent = _agent(conn, conv_id)
         row = conn.execute(
@@ -266,12 +283,28 @@ def ack(conv_id: str, body: Ack, request: Request, loop=Depends(_server_loop)):
             "last_ack_seq=max(last_ack_seq,?) WHERE room_id=? AND conv_id=?",
             (body.seq, body.seq, room_id, conv_id),
         )
-        conn.execute(
-            "UPDATE message_acks SET status='acked',acked_at=? WHERE conv_id=? AND seq<=? "
-            "AND status!='acked' AND seq IN (SELECT seq FROM messages WHERE room_id=?)",
-            (db.now_iso(), conv_id, body.seq, room_id),
-        )
-    if _platform(agent) == "codex":
+        updated_seqs = [
+            r["seq"] for r in conn.execute(
+                "SELECT a.seq FROM message_acks a JOIN messages m ON m.seq=a.seq "
+                "WHERE a.conv_id=? AND a.seq<=? AND a.status!='acked' AND m.room_id=?",
+                (conv_id, body.seq, room_id),
+            ).fetchall()
+        ]
+        if updated_seqs:
+            placeholders = ",".join("?" for _ in updated_seqs)
+            conn.execute(
+                "UPDATE message_acks SET status='acked',acked_at=?,last_error=NULL "
+                f"WHERE conv_id=? AND status!='acked' AND seq IN ({placeholders})",
+                (db.now_iso(), conv_id, *updated_seqs),
+            )
+            acks_map = db.fetch_message_acks(conn, updated_seqs)
+        has_remaining_pending = bool(conn.execute(
+            "SELECT 1 FROM message_acks WHERE conv_id=? AND status='pending' LIMIT 1",
+            (conv_id,),
+        ).fetchone())
+    if acks_map:
+        codex_queue.publish_acks(room_id, acks_map)
+    if _platform(agent) == "codex" and has_remaining_pending:
         loop.call_soon_threadsafe(request.app.state.codex.schedule, conv_id)
     cursor = max(row["last_read_seq"], body.seq)
     _publish(conv_id, room_id=room_id, last_read_seq=cursor)
@@ -282,22 +315,33 @@ def ack(conv_id: str, body: Ack, request: Request, loop=Depends(_server_loop)):
 def pending(conv_id: str):
     with db.db_session() as conn:
         _agent(conn, conv_id)
-        return [db.serialize_message(row) for row in conn.execute(
+        raw_rows = conn.execute(
             "SELECT m.*,r.slug AS room_slug,a.status,a.target_handle FROM message_acks a "
             "JOIN messages m USING(seq) JOIN rooms r ON r.id=m.room_id WHERE a.conv_id=? "
             "AND a.status='pending' AND m.deleted_at IS NULL AND r.archived_at IS NULL "
             "ORDER BY m.seq", (conv_id,)
-        )]
+        ).fetchall()
+        acks_map = db.fetch_message_acks(conn, [row["seq"] for row in raw_rows])
+        return [db.serialize_message(row, acks_map.get(row["seq"], [])) for row in raw_rows]
 
 
 @router.post("/wake/delivered")
 def delivered(body: schemas.AgentAck):
+    room_id = None
+    acks_map: dict[int, list[dict]] = {}
     with db.db_session(write=True) as conn:
         changed = conn.execute(
-            "UPDATE message_acks SET status='delivered',delivered_at=? "
+            "UPDATE message_acks SET status='delivered',delivered_at=?,last_error=NULL "
             "WHERE conv_id=? AND seq=? AND status='pending'",
             (db.now_iso(), body.conv_id, body.seq),
         ).rowcount
+        if changed:
+            row = conn.execute("SELECT room_id FROM messages WHERE seq=?", (body.seq,)).fetchone()
+            if row:
+                room_id = row["room_id"]
+                acks_map = db.fetch_message_acks(conn, [body.seq])
+    if room_id is not None and acks_map:
+        codex_queue.publish_acks(room_id, acks_map)
     return {"ok": True, "delivered": changed}
 
 

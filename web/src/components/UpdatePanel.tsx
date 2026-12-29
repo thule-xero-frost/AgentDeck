@@ -88,6 +88,7 @@ export function UpdatePanel({
   const zh = language === 'zh'
   const [checking, setChecking] = useState(false)
   const [starting, setStarting] = useState(false)
+  const [confirmApply, setConfirmApply] = useState(false)
   const [savingPref, setSavingPref] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
 
@@ -232,7 +233,7 @@ export function UpdatePanel({
               </button>
             : <small role="status">{zh ? '更新已写入，请手动重启本地服务后刷新页面。' : 'Update installed. Restart the server and reload.'}</small>
         ) : (
-          <button type="button" className="primary" disabled={!primaryCanRun} onClick={handleApply}>
+          <button type="button" className="primary" disabled={!primaryCanRun} onClick={() => setConfirmApply(true)}>
             {status?.state === 'updating'
               ? (zh ? '更新中…' : 'Updating…')
               : status?.state === 'restarting'
@@ -243,6 +244,22 @@ export function UpdatePanel({
           </button>
         )}
       </div>
+
+      {confirmApply && status && !busy && <div className="board-item confirm-box stack" role="status">
+        <strong>{zh ? '本机程序更新确认' : 'Confirm local application update'}</strong>
+        <small>{zh ? '操作者' : 'Operator'}: {zh ? '当前本地用户' : 'Local user'}</small>
+        <small>
+          {zh ? '变更范围' : 'Change scope'}: {status.install_mode === 'git' ? 'Git fast-forward' : 'GitHub ZIP overlay'}
+          {' · '}<code>{status.repo}@{status.branch}</code>
+          {' · '}{zh ? '更新程序代码与 web/dist（严格保留 data/、rooms/ 与认证凭证）' : 'updates source & web/dist only (preserves data/, rooms/, auth)'}
+        </small>
+        <div className="file-list">
+          <button type="button" className="primary" onClick={() => { setConfirmApply(false); void handleApply() }}>
+            {zh ? '确认更新' : 'Confirm update'}
+          </button>
+          <button type="button" onClick={() => setConfirmApply(false)}>{zh ? '取消' : 'Cancel'}</button>
+        </div>
+      </div>}
 
       {(status?.state === 'updating' || status?.state === 'restarting') && <div className="stack update-progress">
         <div className="toolbar">

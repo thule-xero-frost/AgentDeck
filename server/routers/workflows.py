@@ -28,18 +28,22 @@ class Patch(schemas.Payload):
     target_passes: schemas.Seq | None = None
     consensus: str | None = None
     consensus_file: schemas.PathText | None = None
+    consensus_message_seq: schemas.Seq | None = None
+    blind_independent: bool | None = None
+    allow_vote_only: bool | None = None
 
     @model_validator(mode="after")
     def check_changes(self):
         fields = self.model_fields_set - {"version"}
-        if not fields or any(getattr(self, k) is None for k in fields - {"consensus", "consensus_file"}):
+        nullable = {"consensus", "consensus_file", "consensus_message_seq"}
+        if not fields or any(getattr(self, k) is None for k in fields - nullable):
             raise ValueError("Invalid workflow changes")
         return self
 
 
 class Advance(schemas.Payload):
     version: schemas.Seq
-    notify: bool = Field(False, validation_alias=AliasChoices("notify", "post_handoff"))
+    notify: bool = Field(True, validation_alias=AliasChoices("notify", "post_handoff"))
 
 
 class Submit(Advance):

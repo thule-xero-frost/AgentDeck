@@ -14,6 +14,7 @@ function Diagnostics({ language }: { language: Language }) {
   const [failed, setFailed] = useState(false)
   const [loading, setLoading] = useState(true)
   const [attempt, setAttempt] = useState(0)
+  const [pendingHook, setPendingHook] = useState<{ target: 'antigravity' | 'claude'; action: 'install' | 'uninstall'; path: string } | null>(null)
   const reload = () => setAttempt(n => n + 1)
   useEffect(() => {
     let active = true
@@ -45,18 +46,34 @@ function Diagnostics({ language }: { language: Language }) {
     {(['antigravity', 'claude'] as const).map(target => {
       const info = hooks?.[target]
       const installed = info?.installed
+      const action = installed ? 'uninstall' : 'install'
       return <div className="toolbar" key={target}>
         <strong>{target === 'antigravity' ? 'Antigravity' : 'Claude Code'} hook</strong>
-        <button disabled={loading || !info || 'error' in info} onClick={async () => {
-          setLoading(true)
-          try {
-            await api.installHooks({ target, action: installed ? 'uninstall' : 'install' })
-            reload()
-          } catch { setFailed(true); setLoading(false) }
+        <button disabled={loading || !info || 'error' in info} onClick={() => {
+          if (!info || 'error' in info) return
+          setPendingHook({ target, action, path: info.path })
         }}>{installed ? (zh ? '卸载' : 'Uninstall') : (zh ? '安装' : 'Install')}</button>
         {info && 'error' in info && <small role="alert">{info.error}</small>}
       </div>
     })}
+    {pendingHook && <div className="board-item confirm-box stack" role="status">
+      <strong>{zh ? '本机配置变更确认' : 'Confirm local configuration change'}</strong>
+      <small>{zh ? '操作者' : 'Operator'}: {zh ? '当前本地用户' : 'Local user'}</small>
+      <small>{zh ? '操作内容' : 'Action'}: {pendingHook.target} hook ({pendingHook.action})</small>
+      <small>{zh ? '变更范围' : 'Target file'}: <code>{pendingHook.path}</code>（{zh ? '仅修改 AgentDeck Hook 条目并自动备份原文件' : 'updates AgentDeck hook entries only with automatic backup'}）</small>
+      <div className="file-list">
+        <button type="button" className="primary" disabled={loading} onClick={async () => {
+          const req = pendingHook
+          setPendingHook(null)
+          setLoading(true)
+          try {
+            await api.installHooks({ target: req.target, action: req.action })
+            reload()
+          } catch { setFailed(true); setLoading(false) }
+        }}>{zh ? '确认执行' : 'Confirm'}</button>
+        <button type="button" onClick={() => setPendingHook(null)}>{zh ? '取消' : 'Cancel'}</button>
+      </div>
+    </div>}
   </>
 }
 

@@ -2,15 +2,18 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { api, ApiError, connectEvents } from './api.ts'
 import { commands, filterMentions, insertMention, mentionAt, parseSlash } from './composerHelpers.ts'
 import { detectLanguage, t, type Language } from './i18n.ts'
+import {
+  applyAckUpdates, catchUpMessages, createReconnectController, mergeMessages, parseWorkflowHash,
+} from './liveHelpers.ts'
 import type {
-  AuthProof, FileItem, Health, Member, Message, Room, ServerEvent, Settings, SettingsUpdate, UpdateStatus,
+  AuthProof, FileItem, Health, Member, Message, MessageAck, Room, ServerEvent, Settings, SettingsUpdate, TurnLimit, UpdateStatus,
 } from './types.ts'
 import { AuthModal, Modal, PasswordPromptModal, useAuth, type Auth } from './components/AuthModal.tsx'
 import { BoardBar, PanelStatus, useRoomList } from './components/BoardBar.tsx'
 import { MessageItem, type PreviewFile } from './components/MessageItem.tsx'
 import { PreviewDrawer } from './components/PreviewDrawer.tsx'
 import { TasksPanel } from './components/TasksPanel.tsx'
-import { WorkflowBanner, WorkflowPanel } from './components/WorkflowPanel.tsx'
+import { WorkflowBanner, WorkflowPanel, type WorkflowDraft } from './components/WorkflowPanel.tsx'
 import { AlarmsPanel } from './components/AlarmsPanel.tsx'
 import { WorkspaceFilesPanel } from './components/WorkspaceFilesPanel.tsx'
 import { InviteAgentModal } from './components/InviteAgentModal.tsx'
@@ -20,43 +23,36 @@ import { SearchModal } from './components/SearchModal.tsx'
 
 type View = 'chat' | 'tasks' | 'workflows' | 'alarms' | 'files'
 type Dialog = 'auth' | 'settings' | 'search' | 'invite' | 'create' | 'rename' | 'export'
-type Drawer = { mode: 'pinned' } | { mode: 'file'; path: string; line?: number | null; endLine?: number | null }
-type Destination = { slug: string; seq?: number }
+type Drawer = { mode: 'pinned' } | { mode: 'file'; path: string; displayName?: string | null; line?: number | null; endLine?: number | null }
+type Destination = { slug: string; seq?: number; workflowId?: number }
+interface RoomDraft {
+  draft: string
+  reply?: Message
+  attachments: FileItem[]
+}
 const themes = ['dark', 'light', 'glass'] as const
 const loadAlerts = () => api.alerts()
 
-function useLive(onEvent: (event: ServerEvent) => void, resync: () => void) {
-  const handlers = useRef({ onEvent, resync })
-  useLayoutEffect(() => { handlers.current = { onEvent, resync } })
+function useLive(
+  onEvent: (event: ServerEvent) => void,
+  resync: () => void,
+  onDisconnect?: () => void,
+) {
+  const handlers = useRef({ onEvent, resync, onDisconnect })
+  useLayoutEffect(() => { handlers.current = { onEvent, resync, onDisconnect } })
   const [retrying, setRetrying] = useState(false)
   useEffect(() => {
-    let failures = 0
-    let timer: number
-    let stable: number
-    let close: () => void
-    function start() {
-      close = connectEvents(event => {
-        failures = 0
-        setRetrying(false)
-        handlers.current.onEvent(event)
-      }, undefined, () => {
-        close()
-        window.clearTimeout(stable)
-        setRetrying(true)
-        timer = window.setTimeout(start, Math.min(30000, 1000 * 2 ** failures++))
-      })
-      stable = window.setTimeout(() => {
-        if (failures) handlers.current.resync()
-        failures = 0
-        setRetrying(false)
-      }, 2000)
-    }
-    start()
-    return () => {
-      close()
-      window.clearTimeout(timer)
-      window.clearTimeout(stable)
-    }
+    const controller = createReconnectController({
+      connect: (handleEvent, handleError, handleOpen) =>
+        connectEvents(handleEvent, undefined, handleError, handleOpen),
+      onEvent: event => handlers.current.onEvent(event),
+      onReconnect: () => handlers.current.resync(),
+      onStateChange: next => {
+        if (next) handlers.current.onDisconnect?.()
+        setRetrying(next)
+      },
+    })
+    return () => controller.stop()
   }, [])
   return retrying
 }
@@ -100,13 +96,7 @@ function useAlertCue(settings: Settings) {
   }
 }
 
-function merge(messages: Message[], incoming: Message[]) {
-  const bySeq = new Map(messages.map(m => [m.seq, m]))
-  incoming.forEach(m => bySeq.set(m.seq, m))
-  return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
-}
-
-function useHistory(slug: string, revision: number, visible: boolean, fail: () => void) {
+function useHistory(slug: string, visible: boolean, fail: () => void) {
   const [messages, setMessages] = useState<Message[]>([])
   const [loading, setLoading] = useState(true)
   const [older, setOlder] = useState(false)
@@ -116,21 +106,93 @@ function useHistory(slug: string, revision: number, visible: boolean, fail: () =
   const follow = useRef(true)
   const anchor = useRef<{ height: number; top: number } | null>(null)
   const request = useRef(0)
+  const catchupToken = useRef(0)
+  const catchupRetryTimer = useRef<number | undefined>(undefined)
+  const syncedSeq = useRef(0)
+  const gapLocked = useRef(false)
   const [attempt, setAttempt] = useState(0)
   const [failed, setFailed] = useState(false)
-  const receive = useCallback((items: Message[]) => setMessages(previous => merge(previous, items)), [])
+  const receive = useCallback((items: Message[], opts?: { live?: boolean }) => {
+    if (!items.length) return
+    if (opts?.live && !gapLocked.current) {
+      const maxSeq = items[items.length - 1].seq
+      if (maxSeq > syncedSeq.current) syncedSeq.current = maxSeq
+    }
+    setMessages(previous => mergeMessages(previous, items))
+  }, [])
+  const patchAcks = useCallback((updates: readonly { seq: number; acks: MessageAck[] }[]) => {
+    setMessages(previous => applyAckUpdates(previous, updates))
+  }, [])
+  const markDisconnected = useCallback(() => {
+    // Freeze the catch-up start cursor so early live events on reconnect cannot skip gaps.
+    gapLocked.current = true
+  }, [])
   useEffect(() => {
     let active = true
+    const run = ++catchupToken.current
+    if (catchupRetryTimer.current !== undefined) {
+      window.clearTimeout(catchupRetryTimer.current)
+      catchupRetryTimer.current = undefined
+    }
+    gapLocked.current = false
+    syncedSeq.current = 0
     setLoading(true)
     setFailed(false)
     api.messages(slug, { limit: 100 }).then(data => {
-      if (!active) return
-      setMessages(previous => merge(data, previous))
+      if (!active || catchupToken.current !== run) return
+      if (data.length) syncedSeq.current = Math.max(syncedSeq.current, data[data.length - 1].seq)
+      setMessages(previous => mergeMessages(data, previous))
       setOlder(data.length === 100)
     }).catch(() => { if (active) setFailed(true) })
       .finally(() => { if (active) setLoading(false) })
-    return () => { active = false; ++request.current }
-  }, [slug, revision, attempt])
+    return () => {
+      active = false
+      ++request.current
+      ++catchupToken.current
+      if (catchupRetryTimer.current !== undefined) {
+        window.clearTimeout(catchupRetryTimer.current)
+        catchupRetryTimer.current = undefined
+      }
+    }
+  }, [slug, attempt])
+
+  const catchUp = useCallback(async (retryAttempt = 0) => {
+    const run = ++catchupToken.current
+    if (catchupRetryTimer.current !== undefined) {
+      window.clearTimeout(catchupRetryTimer.current)
+      catchupRetryTimer.current = undefined
+    }
+    const startSeq = syncedSeq.current
+    gapLocked.current = true
+    try {
+      const data = startSeq > 0
+        ? await catchUpMessages(
+          (since, limit) => api.messages(slug, { since, limit }),
+          startSeq,
+          { isCancelled: () => catchupToken.current !== run },
+        )
+        : await api.messages(slug, { limit: 100 })
+      if (catchupToken.current !== run) return
+      if (data.length) {
+        const lastFetched = data[data.length - 1].seq
+        if (lastFetched > syncedSeq.current) syncedSeq.current = lastFetched
+        setMessages(previous => {
+          const merged = mergeMessages(previous, data)
+          if (merged.length) syncedSeq.current = Math.max(syncedSeq.current, merged[merged.length - 1].seq)
+          return merged
+        })
+      }
+      gapLocked.current = false
+    } catch {
+      // Keep gapLocked frozen on transient failures and retry with bounded backoff.
+      if (catchupToken.current === run) {
+        const delay = Math.min(30000, 2000 * 2 ** Math.min(retryAttempt, 4))
+        catchupRetryTimer.current = window.setTimeout(() => {
+          if (catchupToken.current === run) void catchUp(retryAttempt + 1)
+        }, delay)
+      }
+    }
+  }, [slug])
 
   function latest() {
     ++request.current
@@ -195,11 +257,12 @@ function useHistory(slug: string, revision: number, visible: boolean, fail: () =
     follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
     setAway(!follow.current)
   }
-  return { messages, receive, stream, latest, jump, away, older, backfill, scroll,
+  return { messages, receive, patchAcks, catchUp, markDisconnected, stream, latest, jump, away, older, backfill, scroll,
     loading, failed, reload: () => setAttempt(n => n + 1) }
 }
 
 function Members({ language, members, invite }: { language: Language; members: Member[]; invite: () => void }) {
+  const zh = language === 'zh'
   return <section className="stack">
     <div className="toolbar"><h3>{t(language, 'members')} · {members.length}</h3>
       <button onClick={invite}>＋ {t(language, 'invite')}</button>
@@ -213,6 +276,9 @@ function Members({ language, members, invite }: { language: Language; members: M
           : (member.watch_online || member.status === 'idle')
             ? 'online'
             : 'offline'
+      const waiting = member.status === 'waiting_approval'
+      const isRoomConfirm = member.approval_kind === 'room_confirm'
+      const clientName = member.approval_client || member.platform || (zh ? '原客户端' : 'original client')
       return <div className="member" key={member.conv_id}>
         <div className="toolbar">
           <strong><i className={'presence ' + dotState} />@{member.handle}</strong>
@@ -222,6 +288,21 @@ function Members({ language, members, invite }: { language: Language; members: M
           <small>{[member.status, member.model || member.platform].filter(Boolean).join(' · ')}</small>
           {usage != null && <small>{Math.round(usage)}%</small>}
         </div>
+        {waiting && <div className="approval-box" role="status">
+          <small>
+            <strong>{isRoomConfirm ? (zh ? '房间确认' : 'Room confirm') : (zh ? '客户端授权' : 'Client approval')}</strong>
+            {' · '}
+            {isRoomConfirm
+              ? (zh ? '请在本房间回复确认' : 'Reply in this room to confirm')
+              : (zh ? `等待在 ${clientName} 确认` : `Waiting for approval in ${clientName}`)}
+          </small>
+          {member.approval_task && <small>{zh ? '任务' : 'Task'}: {member.approval_task}</small>}
+          <small>
+            {member.approval_hint || (isRoomConfirm
+              ? (zh ? '无需切换窗口，直接在房间聊天区回复即可。' : 'Respond directly in this room chat.')
+              : (zh ? `请切回 ${clientName} 原会话窗口点击批准，避免在房间重复回复。` : `Return to the ${clientName} session window to approve.`))}
+          </small>
+        </div>}
         {usage != null && <progress aria-label={'@' + member.handle + ' context'} value={usage} max={100} />}
       </div>
     })}
@@ -267,12 +348,19 @@ interface WorkspaceProps {
   navigate: (target: Destination) => void
   saveRoom: (room: Room) => void
   destination: Destination
+  workflowDrafts: Record<string, WorkflowDraft>
+  savedDraft?: RoomDraft
+  onSaveDraft: (draft: RoomDraft | undefined) => void
 }
 
-function Workspace({ room, rooms, health, auth, language, settings, onSettings, navigate, saveRoom, destination }: WorkspaceProps) {
+function Workspace({
+  room, rooms, health, auth, language, settings, onSettings, navigate, saveRoom, destination,
+  workflowDrafts, savedDraft, onSaveDraft,
+}: WorkspaceProps) {
   const zh = language === 'zh'
   const { slug } = room
-  const [view, setView] = useState<View>('chat')
+  const [initialWorkflowId, setInitialWorkflowId] = useState<number | null>(destination.workflowId ?? null)
+  const [view, setView] = useState<View>(destination.workflowId ? 'workflows' : 'chat')
   const [drawer, setDrawer] = useState<Drawer>()
   const [menu, setMenu] = useState(false)
   const [dialog, setDialog] = useState<Dialog>()
@@ -281,6 +369,8 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
   const [awaitingRestart, setAwaitingRestart] = useState(false)
   const initialBootId = useRef(health.boot_id)
   const [prompt, setPrompt] = useState(false)
+  const pendingPromptAction = useRef<((proof: AuthProof) => Promise<void>) | null>(null)
+  const pendingPromptCancel = useRef<(() => void) | null>(null)
   const [toast, setToast] = useState('')
   const [revision, setRevision] = useState(0)
   const [keys, setKeys] = useState<Record<string, number>>({})
@@ -291,17 +381,28 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
   const workflows = useRoomList(slug, api.workflows, panel('workflows').refreshKey)
   const cue = useAlertCue(settings)
   const fail = () => setToast(zh ? '操作未完成，请检查输入和连接。' : 'Action failed. Check your input and connection.')
-  const history = useHistory(slug, revision, view === 'chat',
+  const history = useHistory(slug, view === 'chat',
     () => setToast(zh ? '未找到消息' : 'Message unavailable'))
-  const [draft, setDraft] = useState('')
-  const [caret, setCaret] = useState(0)
+  const [draft, setDraft] = useState(() => savedDraft?.draft ?? '')
+  const [caret, setCaret] = useState(() => savedDraft?.draft.length ?? 0)
   const [choice, setChoice] = useState(0)
   const [suggest, setSuggest] = useState(false)
-  const [reply, setReply] = useState<Message>()
-  const [attachments, setAttachments] = useState<FileItem[]>([])
+  const [reply, setReply] = useState<Message | undefined>(() => savedDraft?.reply)
+  const [attachments, setAttachments] = useState<FileItem[]>(() => savedDraft?.attachments ?? [])
+  const [turnLimits, setTurnLimits] = useState<TurnLimit[]>([])
+  const [resolvingChain, setResolvingChain] = useState<string | null>(null)
   const [uploading, setUploading] = useState(0)
   const [sending, setSending] = useState(false)
   const [drag, setDrag] = useState(false)
+  useEffect(() => {
+    if (!draft && !reply && !attachments.length) onSaveDraft(undefined)
+    else onSaveDraft({ draft, reply, attachments })
+  }, [draft, reply, attachments, onSaveDraft])
+  useEffect(() => {
+    let active = true
+    api.turnLimits(slug).then(items => { if (active) setTurnLimits(items) }).catch(() => {})
+    return () => { active = false }
+  }, [slug, revision])
   const text = useRef<HTMLTextAreaElement>(null)
   const files = useRef<HTMLInputElement>(null)
   const board = useRef<HTMLDivElement>(null)
@@ -317,10 +418,18 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
     if (name === 'settings') setSettingsTab(tab)
     setDialog(name)
   }
+  function clearWorkflowHash() {
+    if (typeof window !== 'undefined' && parseWorkflowHash(window.location.hash) && window.history?.replaceState) {
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search)
+      } catch { /* Ignore history restrictions. */ }
+    }
+  }
   function changeView(next: View) {
     setView(next)
     setMenu(false)
     setSuggest(false)
+    if (next !== 'workflows') clearWorkflowHash()
     if (compact) setDrawer(undefined)
   }
   function jump(seq?: number) {
@@ -331,12 +440,21 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
   function go(target: Destination) {
     setDialog(undefined)
     setMenu(false)
+    if (!target.workflowId) clearWorkflowHash()
     if (target.slug === slug) {
-      if (target.seq) jump(target.seq)
+      if (target.workflowId) {
+        setInitialWorkflowId(target.workflowId)
+        setView('workflows')
+      } else if (target.seq) jump(target.seq)
     } else navigate(target)
   }
   useEffect(() => {
-    if (destination.seq) jump(destination.seq)
+    if (destination.workflowId) {
+      setInitialWorkflowId(destination.workflowId)
+      setView('workflows')
+    } else if (destination.seq) {
+      jump(destination.seq)
+    }
   }, [destination])
   useEffect(() => {
     const media = mobile.current
@@ -396,9 +514,20 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
       case 'message':
       case 'pin':
         if (event.message.room_id === room.id) {
-          history.receive([event.message])
+          history.receive([event.message], { live: event.type === 'message' })
           if (event.type === 'pin') bump('pins')
           if (event.message.media_items.length) bump('files')
+        }
+        break
+      case 'acks_updated':
+        if (event.room_id === room.id) history.patchAcks(event.updates)
+        break
+      case 'turn_limit':
+        if (event.room_id === room.id) {
+          setTurnLimits(old => {
+            const rest = old.filter(item => item.chain_key !== event.chain_key)
+            return event.paused ? [event, ...rest] : rest
+          })
         }
         break
       case 'agent_updated': if (!event.room_id || event.room_id === room.id) bump('members'); break
@@ -426,15 +555,16 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
         window.location.reload()
       }
     }).catch(() => {})
+    void history.catchUp()
     setRevision(value => value + 1)
     auth.sync()
     api.settings().then(onSettings).catch(fail)
     api.updateStatus().then(setUpdateStatus).catch(() => {})
-  })
+  }, history.markDisconnected)
   const saveSettings = async (patch: SettingsUpdate) => onSettings(await api.updateSettings(patch))
-  const preview: PreviewFile = (path, line, endLine) => {
+  const preview: PreviewFile = (path, line, endLine, displayName) => {
     setDialog(undefined)
-    setDrawer({ mode: 'file', path, line, endLine })
+    setDrawer({ mode: 'file', path, line, endLine, displayName })
   }
   const messageProps = {
     language, slug, onPreview: preview, onJump: jump,
@@ -445,6 +575,7 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
       requestAnimationFrame(() => text.current?.focus())
     },
     onPinChange: (message: Message) => { history.receive([message]); bump('pins') },
+    onAcksChange: (seq: number, acks: MessageAck[]) => history.patchAcks([{ seq, acks }]),
   }
   const bySeq = new Map(history.messages.map(message => [message.seq, message]))
   const mention = mentionAt(draft, caret)
@@ -472,16 +603,97 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
   function attach(file: FileItem) {
     setAttachments(current => current.some(f => f.path === file.path) ? current : [...current, file])
   }
+  const maxUploadBytes = health.max_upload_bytes ?? 25 * 1024 * 1024
+  const maxUploadMiB = Math.max(1, Math.round(maxUploadBytes / (1024 * 1024)))
   async function upload(list: File[]) {
     if (!list.length || sending || prompt) return
     setUploading(n => n + 1)
     try {
       for (const file of list) {
+        if (file.size > maxUploadBytes) {
+          setToast(zh
+            ? `文件超过上传上限（${maxUploadMiB} MiB） · ${file.name}`
+            : `File exceeds ${maxUploadMiB} MiB upload limit · ${file.name}`)
+          continue
+        }
         try { attach(await api.upload(slug, file)) }
-        catch { setToast((zh ? '上传失败 · ' : 'Upload failed · ') + file.name) }
+        catch (err) {
+          const reason = err instanceof ApiError ? err.message : ''
+          setToast((zh ? '上传失败 · ' : 'Upload failed · ') + file.name + (reason ? ' (' + reason + ')' : ''))
+        }
       }
       bump('files')
     } finally { setUploading(n => n - 1) }
+  }
+  async function resolveTurn(chainKey: string, action: 'continue' | 'stop') {
+    setResolvingChain(chainKey)
+    try {
+      await api.resolveTurnLimit(slug, { chain_key: chainKey, action })
+      setTurnLimits(old => old.filter(item => item.chain_key !== chainKey))
+    } catch { fail() } finally { setResolvingChain(null) }
+  }
+  async function sendTestMention(handle: string): Promise<number | null> {
+    if (!auth.status?.password_set) {
+      open('auth')
+      return null
+    }
+    const content = zh
+      ? `@${handle} AgentDeck 连接测试：收到请回复并调用 ack 确认。`
+      : `@${handle} AgentDeck connectivity test: please reply and call ack.`
+    const execute = async (authorization: AuthProof | string) => {
+      const result = await api.sendHuman(slug, { content }, authorization)
+      history.receive(result)
+      return result[result.length - 1]?.seq ?? null
+    }
+    if (auth.status.auth_mode === 'session_unlock' && auth.token()) {
+      try {
+        return await execute(auth.token()!)
+      } catch (err) {
+        if (err instanceof ApiError && [401, 403].includes(err.status)) {
+          auth.clear()
+          auth.sync()
+        } else {
+          throw err
+        }
+      }
+    }
+    // Support strict mode and locked session_unlock by prompting for a one-time proof.
+    return new Promise<number | null>((resolve, reject) => {
+      pendingPromptCancel.current = () => {
+        pendingPromptAction.current = null
+        pendingPromptCancel.current = null
+        resolve(null)
+      }
+      pendingPromptAction.current = async (proof: AuthProof) => {
+        try {
+          if (auth.status?.auth_mode === 'session_unlock') {
+            await auth.unlock(proof)
+            const seq = await execute(auth.token()!)
+            pendingPromptAction.current = null
+            pendingPromptCancel.current = null
+            resolve(seq)
+          } else {
+            const seq = await execute(proof)
+            pendingPromptAction.current = null
+            pendingPromptCancel.current = null
+            resolve(seq)
+          }
+        } catch (err) {
+          if (err instanceof ApiError && [401, 403].includes(err.status)) {
+            auth.clear()
+            auth.sync()
+            // Keep pendingPromptAction active so retrying inside PasswordPromptModal never falls back to send().
+            throw err
+          }
+          // Non-auth error: close PasswordPromptModal cleanly and surface the error in InviteAgentModal.
+          pendingPromptAction.current = null
+          pendingPromptCancel.current = null
+          setPrompt(false)
+          reject(err)
+        }
+      }
+      setPrompt(true)
+    })
   }
   function reset() {
     setDraft('')
@@ -548,7 +760,7 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
       try { await send() } catch { fail() }
     }
   }
-  const active = workflows.items.find(w => w.status === 'active')
+  const active = workflows.items.find(w => (w.status === 'active' || w.status === 'paused') && w.phase !== 'completed')
   const alert = alerts.items[0]
   const destinationRoom = rooms.find(r => r.id === alert?.room_id)
   const label = auth.unlocked ? auth.countdown : !auth.status?.password_set ? (zh ? '设置密码' : 'Set password')
@@ -662,13 +874,32 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
                 aria-selected={selected === i} onMouseDown={e => e.preventDefault()} onClick={() => choose(value)}>
                 {value}</button>)}
             </div>}
+            {!!turnLimits.length && <div className="stack turn-limit-banner" role="status">
+              {turnLimits.map(limit => <div className="toolbar" key={limit.chain_key}>
+                <small>
+                  {zh
+                    ? `⚠️ 助手连续互 @ 已达上限（${limit.turn_count}/${limit.max_turns} 轮，${limit.chain_key}），已暂停自动唤醒。人类消息与独立任务不受影响。`
+                    : `⚠️ Agent ping-pong cap reached (${limit.turn_count}/${limit.max_turns}, ${limit.chain_key}). Auto-wakeup paused; human messages and separate tasks are unaffected.`}
+                </small>
+                <div className="file-list">
+                  <button type="button" className="primary" disabled={resolvingChain === limit.chain_key}
+                    onClick={() => void resolveTurn(limit.chain_key, 'continue')}>
+                    {zh ? '继续' : 'Continue'}
+                  </button>
+                  <button type="button" disabled={resolvingChain === limit.chain_key}
+                    onClick={() => void resolveTurn(limit.chain_key, 'stop')}>
+                    {zh ? '结束' : 'Stop'}
+                  </button>
+                </div>
+              </div>)}
+            </div>}
             {reply && <div className="toolbar reply">
               <span>↳ @{reply.sender_handle} · {reply.content.slice(0, 70)}</span>
               <button aria-label={t(language, 'close')} onClick={() => setReply(undefined)}>✕</button>
             </div>}
             {!!attachments.length && <div className="file-list staged">
               {attachments.map(f => <button key={f.path} title={f.path} disabled={sending}
-                onClick={() => setAttachments(old => old.filter(item => item !== f))}>{f.name} ×</button>)}
+                onClick={() => setAttachments(old => old.filter(item => item !== f))}>{f.original_name || f.name} ×</button>)}
             </div>}
             <textarea ref={text} rows={1} value={draft} maxLength={4000} disabled={sending}
               placeholder={zh ? '发送消息 · @ 提及助手 · / 命令' : 'Message · @ mention · / commands'}
@@ -706,7 +937,8 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
                 <input ref={files} hidden multiple type="file" onChange={e => {
                   void upload(Array.from(e.target.files ?? [])); e.target.value = ''
                 }} />
-                <button disabled={sending} aria-label={zh ? '附件' : 'Attach files'} onClick={() => files.current?.click()}>
+                <button disabled={sending} title={zh ? `上传附件（单文件上限 ${maxUploadMiB} MiB）` : `Attach files (max ${maxUploadMiB} MiB)`}
+                  aria-label={zh ? '附件' : 'Attach files'} onClick={() => files.current?.click()}>
                   {uploading ? '…' : '＋'}</button>
                 <button onClick={() => jump()}>{zh ? '我的上一条' : 'My last'}</button>
                 {history.away && <button onClick={history.latest}>↓ {zh ? '最新' : 'Latest'}</button>}
@@ -718,11 +950,14 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
             </div>
           </footer>
         </> : <div className="scroll-area panel-content" key={view}>
-          {view === 'tasks' && <TasksPanel {...panel('tasks')} onJump={jump} onPreview={preview} />}
+          {view === 'tasks' && <TasksPanel {...panel('tasks')} members={members.items}
+            humanHandle={health.human_handle} onJump={jump} onPreview={preview} />}
           {view === 'workflows' && <WorkflowPanel {...panel('workflows')} members={members.items}
-            onChange={() => bump('workflows')} />}
+            onChange={() => bump('workflows')} onJump={jump} onPreview={preview}
+            initialWorkflowId={initialWorkflowId} draftStore={workflowDrafts} />}
           {view === 'alarms' && <AlarmsPanel {...panel('alarms')} defaultTimezone={settings.default_timezone} />}
-          {view === 'files' && <WorkspaceFilesPanel {...panel('files')} onPreview={preview}
+          {view === 'files' && <WorkspaceFilesPanel {...panel('files')} maxUploadBytes={maxUploadBytes}
+            onPreview={preview} onJump={jump}
             onAttach={file => { attach(file); changeView('chat') }} />}
         </div>}
       </section>
@@ -742,7 +977,9 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
     />}
     {dialog === 'search' && <SearchModal {...modalProps} room={room} onPreview={preview}
       onJump={(slug, seq) => go({ slug, seq })} />}
-    {dialog === 'invite' && <InviteAgentModal {...modalProps} room={slug} humanHandle={health.human_handle} />}
+    {dialog === 'invite' && <InviteAgentModal {...modalProps} room={slug} humanHandle={health.human_handle}
+      collabDir={room.collab_dir} members={members.items} messages={history.messages}
+      onTestMention={sendTestMention} />}
     {(dialog === 'create' || dialog === 'rename') && <RoomForm {...modalProps}
       room={dialog === 'rename' ? room : undefined} onSave={updated => { setDialog(undefined); saveRoom(updated) }} />}
     {dialog === 'export' && <Modal {...modalProps} title={(zh ? '导出' : 'Export') + ' · #' + room.name}>
@@ -751,7 +988,11 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
           ↓ {format === 'md' ? 'Markdown' : 'JSON'}</a>)}</div>
     </Modal>}
     {prompt && auth.status && <PasswordPromptModal language={language} status={auth.status}
-      onClose={() => setPrompt(false)} onConfirm={send} />}
+      onClose={() => {
+        setPrompt(false)
+        pendingPromptCancel.current?.()
+      }}
+      onConfirm={proof => pendingPromptAction.current ? pendingPromptAction.current(proof) : send(proof)} />}
     {toast && <div className="toast" role="alert">{toast}</div>}
   </main>
 }
@@ -760,10 +1001,14 @@ export default function App() {
   const auth = useAuth()
   const [health, setHealth] = useState<Health>()
   const [rooms, setRooms] = useState<Room[]>([])
+  const roomsRef = useRef<Room[]>([])
+  roomsRef.current = rooms
   const [settings, setSettings] = useState<Settings>()
   const [destination, setDestination] = useState<Destination>()
   const [failed, setFailed] = useState(false)
   const [attempt, setAttempt] = useState(0)
+  const workflowDraftsRef = useRef<Record<string, WorkflowDraft>>({})
+  const roomDraftsRef = useRef<Record<number, RoomDraft>>({})
   const language = detectLanguage(settings?.language || navigator.language)
   useEffect(() => {
     document.documentElement.lang = language
@@ -777,18 +1022,52 @@ export default function App() {
       setHealth(server)
       setRooms(list)
       setSettings(prefs)
-      setDestination({ slug: list.find(r => r.slug === server.default_room)?.slug ?? list[0]?.slug })
+      const parsed = typeof window !== 'undefined' ? parseWorkflowHash(window.location.hash) : null
+      const matchedRoom = parsed?.slug ? list.find(r => r.slug === parsed.slug) : undefined
+      const defaultSlug = list.find(r => r.slug === server.default_room)?.slug ?? list[0]?.slug
+      const validWorkflow = parsed && (!parsed.slug || Boolean(matchedRoom))
+      setDestination({
+        slug: matchedRoom?.slug ?? defaultSlug,
+        ...(validWorkflow ? { workflowId: parsed.wfId } : {}),
+      })
     }).catch(() => { if (active) setFailed(true) })
     return () => { active = false }
   }, [attempt])
+  useEffect(() => {
+    function onHashChange() {
+      const parsed = parseWorkflowHash(window.location.hash)
+      if (!parsed) return
+      if (parsed.slug) {
+        const exists = roomsRef.current.some(r => r.slug === parsed.slug)
+        if (!exists) return
+      }
+      setDestination(current => ({
+        slug: parsed.slug || current?.slug || health?.default_room || 'general',
+        workflowId: parsed.wfId,
+      }))
+    }
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [health?.default_room])
 
   function saveRoom(updated: Room) {
+    if (typeof window !== 'undefined' && parseWorkflowHash(window.location.hash) && window.history?.replaceState) {
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search)
+      } catch { /* Ignore history restrictions. */ }
+    }
     setRooms(previous => [...previous.filter(r => r.id !== updated.id), updated].sort((a, b) => a.id - b.id))
     setDestination({ slug: updated.slug })
   }
   const room = rooms.find(r => r.slug === destination?.slug)
   if (room && health && settings && destination) return <Workspace key={room.id}
     {...{ room, rooms, health, settings, language, auth, destination, saveRoom }}
+    workflowDrafts={workflowDraftsRef.current}
+    savedDraft={roomDraftsRef.current[room.id]}
+    onSaveDraft={next => {
+      if (next) roomDraftsRef.current[room.id] = next
+      else delete roomDraftsRef.current[room.id]
+    }}
     navigate={target => {
       if (rooms.some(r => r.slug === target.slug)) setDestination(target)
       else api.room(target.slug).then(value => {

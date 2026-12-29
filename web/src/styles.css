@@ -241,6 +241,9 @@ textarea { resize: vertical; width: 100%; }
 code, pre, kbd, .diff { font: .92rem/1.55 var(--mono); tab-size: 4; }
 :not(pre) > code, kbd { background: var(--sunken); border-radius: 4px; padding: 2px 5px; }
 .code-block, .diagram, .diff { background: var(--sunken); border-radius: 9px; border: 1px solid var(--border); overflow: hidden; }
+pre.code-block { overflow: auto; }
+.modal pre.code-block.wrap { overflow: visible; max-height: none; }
+.modal pre.invite-pre { font-size: .8rem; line-height: 1.38; padding: 9px 11px; }
 .code-toolbar { display: flex; align-items: center; justify-content: space-between; padding: 4px 10px; color: var(--muted); font-size: .86rem; }
 .code-toolbar button { min-height: 28px; padding: 2px 7px; }
 pre, .katex-display, .table-wrap, .diff, .diagram { overflow: auto; max-width: 100%; }
@@ -412,6 +415,7 @@ kbd { font-size: .76rem; color: var(--muted); }
 .message-list { overflow-anchor: none; }
 .message-meta button { font-size: .84rem; padding: 2px 6px; min-height: 27px; }
 .message[data-role="human"] .message-meta { justify-content: flex-end; }
+.message[data-role="human"] .ack-list { justify-content: flex-end; }
 .message[data-role="human"] .bubble { margin-inline-start: auto; }
 .bubble { box-shadow: 0 2px 6px #00000009; }
 .message { border-radius: 9px; }
@@ -500,6 +504,7 @@ mark { border-radius: 3px; color: var(--on-accent); background: var(--accent); }
   .message-meta { gap: 5px; }
   .preview-body { padding: 10px; }
   .toolbar button { min-height: 40px; }
+  .update-meta th { width: 38%; }
 }
 @media (prefers-reduced-motion: reduce) {
   button, .workspace, .sidebar { transition: none; }
@@ -510,4 +515,10 @@ mark { border-radius: 3px; color: var(--on-accent); background: var(--accent); }
   button[aria-pressed="true"], nav [aria-current="page"] { outline: 2px solid Highlight; }
   .connection::before, .presence { border: 1px solid CanvasText; }
 }
+.ack-chip { gap: 6px; padding: 2px 8px; }
+.ack-chip button { padding: 1px 6px; min-height: 22px; font-size: .78rem; }
+.approval-box { display: grid; gap: 3px; margin-top: 4px; padding: 6px 8px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--edge)); background: color-mix(in srgb, var(--warning) 10%, var(--sunken)); }
+.scope-box { display: grid; gap: 4px; }
+.confirm-box { border-color: color-mix(in srgb, var(--accent) 55%, var(--edge)); background: color-mix(in srgb, var(--accent) 10%, var(--sunken)); }
+.turn-limit-banner { padding: 8px 10px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--warning) 50%, var(--edge)); background: color-mix(in srgb, var(--warning) 12%, var(--sunken)); margin-bottom: 6px; }
 [hidden] { display: none !important; }

@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api.ts'
 import { t, type Language } from '../i18n.ts'
-import type { FileRequest, Message } from '../types.ts'
+import type { FileRequest, Message, MessageAck } from '../types.ts'
 import { MessageMarkdown } from './MessageMarkdown.tsx'
 
-export type PreviewFile = (path: string, line?: number | null, endLine?: number | null) => void
+export type PreviewFile = (path: string, line?: number | null, endLine?: number | null, displayName?: string | null) => void
 
 export function FileActions({ language, path, line }: FileRequest & { language: Language }) {
   const zh = language === 'zh'
@@ -62,6 +62,7 @@ export interface MessageItemProps {
   onReply: (message: Message) => void
   onPreview: PreviewFile
   onPinChange?: (message: Message) => void
+  onAcksChange?: (seq: number, acks: MessageAck[]) => void
 }
 
 function Quote({ slug, language, message, replyTo, onJump }: MessageItemProps) {
@@ -90,12 +91,13 @@ function agentColor(handle: string) {
 }
 
 export function MessageItem(props: MessageItemProps) {
-  const { slug, language, message: m, onReply, onPreview, onPinChange } = props
+  const { slug, language, message: m, onReply, onPreview, onPinChange, onAcksChange } = props
   const zh = language === 'zh'
   const human = m.sender_role === 'human'
   const color = human ? 'var(--success)' : agentColor(m.sender_handle)
   const [pinned, setPinned] = useState(m.pinned)
   const [pinState, setPinState] = useState<'busy' | 'failed' | null>(null)
+  const [retryingAck, setRetryingAck] = useState<string | null>(null)
   useEffect(() => { setPinned(m.pinned) }, [m.pinned, m.seq, slug])
   async function togglePin() {
     setPinState('busy')
@@ -108,10 +110,26 @@ export function MessageItem(props: MessageItemProps) {
       setPinState('failed')
     }
   }
-  const receipts = zh ? { pending: '待送达', delivered: '已送达', acked: '已确认' }
-    : { pending: 'Pending', delivered: 'Delivered', acked: 'Acknowledged' }
-  const attachments = [...m.file_refs, ...m.media_items.filter(item => !m.file_refs.some(ref => ref.path === item.path))
-    .map(item => ({ path: item.path, start_line: null, end_line: null }))]
+  async function retryAck(convId: string) {
+    setRetryingAck(convId)
+    try {
+      const updated = await api.retryDelivery(slug, m.seq, convId)
+      onAcksChange?.(m.seq, updated)
+    } catch {
+      /* Ignore transient retry errors; receipt state remains visible. */
+    } finally {
+      setRetryingAck(null)
+    }
+  }
+  const receipts = zh ? { pending: '待投递', delivered: '已入队', acked: '已确认' }
+    : { pending: 'Pending', delivered: 'Queued', acked: 'Acked' }
+  const mediaByPath = new Map(m.media_items.map(item => [item.path, item.original_name ?? null]))
+  const attachments = [
+    ...m.file_refs.map(ref => ({ ...ref, displayName: mediaByPath.get(ref.path) ?? null })),
+    ...m.media_items
+      .filter(item => !m.file_refs.some(ref => ref.path === item.path))
+      .map(item => ({ path: item.path, start_line: null, end_line: null, displayName: item.original_name ?? null })),
+  ]
   return <article className="message" data-role={m.sender_role} data-seq={m.seq}>
     {!human && <strong className="avatar" aria-hidden style={{ display: 'grid', placeItems: 'center', color }}>
       {m.sender_handle.slice(0, 1).toUpperCase()}
@@ -142,12 +160,12 @@ export function MessageItem(props: MessageItemProps) {
             <MessageMarkdown content={m.content} language={language} />}
           {!!attachments.length && <div style={{ display: 'grid', gap: 8, marginTop: 6,
             gridTemplateColumns: 'repeat(auto-fit,minmax(min(210px,100%),1fr))' }}>
-            {attachments.map(({ path, start_line, end_line }, i) =>
+            {attachments.map(({ path, start_line, end_line, displayName }, i) =>
               <div key={path + i}>
                 {mediaKind(path) && <MediaPreview path={path} language={language} />}
                 <div className="file-chip" title={path}>
-                  <button type="button" className="name" onClick={() => onPreview(path, start_line, end_line)}>
-                    {t(language, 'preview')} · {path.split(/[\\/]/).pop()}
+                  <button type="button" className="name" onClick={() => onPreview(path, start_line, end_line, displayName)}>
+                    {t(language, 'preview')} · {displayName || path.split(/[\\/]/).pop()}
                     {start_line && ' #L' + start_line + (end_line ? '–' + end_line : '')}
                   </button>
                 </div>
@@ -158,11 +176,37 @@ export function MessageItem(props: MessageItemProps) {
               </div>)}
           </div>}
         </div>
-        {!!m.acks?.length && <footer className="file-list" style={{ marginTop: 6 }}>
-          {m.acks.map(ack => <small className="file-chip" key={ack.conv_id}
-            style={{ color: ack.status === 'acked' ? 'var(--success)' : undefined }}>
-            {ack.target_handle ? '@' + ack.target_handle : ack.conv_id} · {receipts[ack.status]}
-          </small>)}
+        {!!m.acks?.length && <footer className="file-list ack-list" style={{ marginTop: 6 }}>
+          {m.acks.map(ack => {
+            const retries = ack.retry_count ?? 0
+            const exhausted = ack.status === 'pending' && retries >= 3
+            const stale = ack.status === 'delivered' && !!ack.delivered_at &&
+              (Date.now() - Date.parse(ack.delivered_at) >= 60000)
+            const showRetry = ack.status !== 'acked' && (retries > 0 || ack.status === 'delivered')
+            const statusText = exhausted
+              ? (zh ? `投递失败(${retries}次)` : `Failed (${retries}x)`)
+              : stale
+                ? (zh ? '已入队 · 待确认' : 'Queued · unacked')
+                : receipts[ack.status]
+            const ackColor = ack.status === 'acked'
+              ? 'var(--success)'
+              : exhausted
+                ? 'var(--danger)'
+                : ack.status === 'delivered'
+                  ? 'var(--accent)'
+                  : 'var(--warning)'
+            return <span className="file-chip ack-chip" key={ack.conv_id} style={{ color: ackColor }}>
+              <small>
+                {ack.target_handle ? '@' + ack.target_handle : ack.conv_id} · {statusText}
+                {ack.batch_max_seq && ack.batch_max_seq > ack.seq ? ` (#${ack.batch_max_seq})` : ''}
+              </small>
+              {showRetry && <button type="button" disabled={retryingAck === ack.conv_id}
+                title={zh ? '重新投递唤醒通知' : 'Retry wakeup delivery'}
+                onClick={() => void retryAck(ack.conv_id)}>
+                {retryingAck === ack.conv_id ? '…' : (zh ? '重试' : 'Retry')}
+              </button>}
+            </span>
+          })}
         </footer>}
       </>}
     </div>

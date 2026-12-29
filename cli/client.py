@@ -87,7 +87,7 @@ BOARD = ROOM + "/board"
 TASKS = ROOM + "/tasks"
 WORKFLOWS = ROOM + "/workflows"
 ALARMS = ROOM + "/alarms"
-TASK_FIELDS = "description status priority assignee source_seq file_path sort_order due_at"
+TASK_FIELDS = "description status priority assignee assignee_id source_seq file_path sort_order due_at"
 ALARM_FIELDS = "name target_kind target_id target_handle tz_name count"
 SIGNAL = Operation("Trigger a named event in a room", "POST", ROOM + "/signals",
                    "name", "event_id", agent=True)
@@ -104,35 +104,51 @@ OPERATIONS = {
                       "content", "handle reply_to_seq", True),
     "send_media": Operation("Send local media paths as an agent", "POST", MESSAGES + "/agent",
                             "media_paths", "content handle reply_to_seq", True),
-    "unread": Operation("Read unread messages without acknowledging", "GET",
-                        "/agents/{conv_id}/unread", optional="limit all", agent=True),
-    "pending": Operation("List pending mentions across rooms", "GET", "/agents/{conv_id}/pending",
-                         agent=True),
+    "unread": Operation(
+        "Read unread room messages without acknowledging (use order='oldest' to page forward; "
+        "if omitted is non-null, read omitted pages via range or unread(order='oldest') before acking)",
+        "GET", "/agents/{conv_id}/unread", optional="limit order all", agent=True,
+    ),
+    "pending": Operation(
+        "List pending (undelivered) mentions across rooms; empty pending only means no mentions "
+        "are waiting for delivery — call unread to check unread room messages",
+        "GET", "/agents/{conv_id}/pending", agent=True,
+    ),
     "range": Operation("Get an inclusive sequence range", "GET", MESSAGES + "/range",
                        "from_seq to_seq"),
-    "ack": Operation("Acknowledge messages through seq", "POST", "/agents/{conv_id}/ack",
-                     "seq", agent=True),
+    "ack": Operation(
+        "Acknowledge messages in one room through seq; only ack up to the last contiguous message "
+        "you actually read (handle omitted pages first)",
+        "POST", "/agents/{conv_id}/ack", "seq", agent=True,
+    ),
     "history": Operation("Read room message history", "GET", MESSAGES,
                          optional="since before limit pinned_only"),
     "pin": Operation("Pin a message", "POST", MESSAGES + "/{seq}/pin", "seq"),
     "unpin": Operation("Unpin a message", "DELETE", MESSAGES + "/{seq}/pin", "seq"),
     "search": Operation("Search messages in a room or all rooms", "GET", ROOM + "/search",
                         "q", "limit offset all"),
-    "status": Operation("Report agent status and context usage", "POST", "/agents/status",
-                        "status", "context_used context_limit context_percent model", True),
+    "status": Operation(
+        "Report agent status, context usage, and optional waiting_approval client/task details",
+        "POST", "/agents/status", "status",
+        "context_used context_limit context_percent model approval_client approval_task approval_hint approval_kind",
+        True,
+    ),
     "board_list": Operation("List board entries", "GET", BOARD),
     "board_set": Operation("Write a keyed board entry", "PUT", BOARD + "/{key}", "key content",
                            "label value icon pinned sort_order", True),
     "board_rm": Operation("Remove a board entry", "DELETE", BOARD + "/{key}", "key"),
     "task_list": Operation("List tasks", "GET", TASKS, optional="status assignee"),
     "task_add": Operation("Create a task", "POST", TASKS, "title", TASK_FIELDS, True),
-    "task_update": Operation("Change task fields", "PATCH", TASKS + "/{task_id}",
-                             "task_id", "title " + TASK_FIELDS),
+    "task_claim": Operation("Atomically claim an unassigned task (returns 409 if already claimed)",
+                            "POST", TASKS + "/{task_id}/claim", "task_id", "assignee version", True),
+    "task_update": Operation("Change task fields (pass version for optimistic concurrency)",
+                             "PATCH", TASKS + "/{task_id}", "task_id", "title version " + TASK_FIELDS),
     "task_rm": Operation("Remove a task", "DELETE", TASKS + "/{task_id}", "task_id"),
     "workflow_status": Operation("List workflows or read one by ID", "GET", WORKFLOWS,
                                  optional="wf_id"),
     "workflow_start": Operation("Start a workflow with member IDs or handles", "POST", WORKFLOWS,
-                                "goal participants", "title template target_passes consensus_file", True),
+                                "goal participants",
+                                "title template target_passes consensus_file blind_independent allow_vote_only", True),
     "workflow_submit": Operation("Submit analysis or a consensus verdict", "POST",
                                  WORKFLOWS + "/{wf_id}/submit", "wf_id version",
                                  "content phase message_seq artifact_path verdict notify", True),
@@ -158,7 +174,7 @@ FIELD_TYPES = {
                      "offset context_used context_limit sort_order task_id wf_id version target_passes "
                      "every_seconds count alarm_id").split(), int),
     **dict.fromkeys("after_seconds timeout_seconds context_percent".split(), float),
-    **dict.fromkeys("include_archived pinned_only pinned all notify".split(), bool),
+    **dict.fromkeys("include_archived pinned_only pinned all notify blind_independent allow_vote_only".split(), bool),
     "participants": list, "media_paths": list,
 }
 
@@ -198,7 +214,22 @@ class Client:
             try:
                 detail = json.loads(detail)["detail"]
                 if isinstance(detail, list):
-                    detail = ", ".join(str(item.get("msg")) for item in detail)
+                    parts = []
+                    for item in detail:
+                        if not isinstance(item, dict):
+                            continue
+                        msg = str(item.get("msg") or "")
+                        if not msg:
+                            continue
+                        loc = item.get("loc")
+                        if isinstance(loc, list):
+                            field = ".".join(str(p) for p in loc if p not in ("body", "query"))
+                            parts.append(f"{field}: {msg}" if field else msg)
+                        else:
+                            parts.append(msg)
+                    detail = ", ".join(parts)
+                elif isinstance(detail, dict) and "message" in detail:
+                    detail = str(detail["message"])
             except (ValueError, KeyError, TypeError, AttributeError):
                 pass
             raise ClientError(f"HTTP {exc.code}: {detail or exc.reason}") from exc
@@ -219,10 +250,20 @@ class Client:
 
     def call(self, name, /, **args):
         op = OPERATIONS[name]
+        allowed = sorted(set(op.fields))
         extra = args.keys() - set(op.fields)
         missing = set(op.required.split()) - args.keys()
         if extra or missing:
-            raise ValueError("Unexpected or missing fields: " + ", ".join(sorted(extra | missing)))
+            problems = []
+            if extra:
+                problems.append("unexpected field(s): " + ", ".join(sorted(extra)))
+            if missing:
+                problems.append("missing required field(s): " + ", ".join(sorted(missing)))
+            accepted = ", ".join(allowed) if allowed else "(none)"
+            raise ValueError(
+                f"Tool '{name}' invalid arguments ({'; '.join(problems)}). "
+                f"Accepted fields: {accepted}"
+            )
         for key, value in args.items():
             kind = FIELD_TYPES.get(key, str)
             if kind is float and type(value) is int:

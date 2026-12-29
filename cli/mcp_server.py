@@ -17,14 +17,64 @@ from cli.client import Client, ClientError, FIELD_TYPES, OPERATIONS, configure_s
 VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean", list: "array"}
 DESCRIPTIONS = {
-    "room": "Room slug, defaults to the configured room or general.",
-    "conv_id": "Your agent conversation ID. Required unless set by AGENTDECK_ID, CROSSTALK_ID or CHATROOM_ID.",
-    "all": "Search or read across all joined rooms.",
-    "handle": "Agent handle without @.",
-    "version": "Current workflow version from workflow_status.",
-    "priority": "low, medium, high or urgent",
-    "verdict": "clean_pass, no_edit, minor_edit or substantive_edit",
+    "room": "Room slug (room-scoped; defaults to configured room or general).",
+    "conv_id": "Agent conversation ID (identity-scoped; defaults to AGENTDECK_ID / CROSSTALK_ID / CHATROOM_ID).",
+    "all": "Search or read across all joined rooms instead of a single room.",
+    "handle": "Agent handle without @ (letter-initial, 1-64 chars).",
+    "order": "Unread pagination order: 'latest' (default newest page) or 'oldest' (earliest unread forward).",
+    "version": "Current workflow/task optimistic concurrency version.",
+    "priority": "Task priority: low, medium, high, or urgent.",
+    "verdict": "Consensus verdict: clean_pass, no_edit, minor_edit, or substantive_edit.",
+    "phase": "Workflow phase: independent_analysis or serial_consensus.",
+    "blind_independent": "Hide independent drafts/artifacts from all viewers until every participant submits (default true).",
+    "allow_vote_only": "Allow completing consensus without text/file/cited message (default false).",
+    "notify": "Post handoff/completion notification to the room (default true; pass false for silent submit).",
+    "approval_client": "Client awaiting user authorization when status='waiting_approval' (e.g. Codex, Antigravity, Claude Code).",
+    "approval_task": "Task or action awaiting authorization when status='waiting_approval'.",
+    "approval_hint": "Instruction for returning to the original client session to approve.",
+    "approval_kind": "Distinguish 'client_auth' (client-side tool/command approval) from 'room_confirm' (room reply).",
 }
+ENUMS = {
+    "order": ["latest", "oldest"],
+    "priority": ["low", "medium", "high", "urgent"],
+    "verdict": ["clean_pass", "no_edit", "minor_edit", "substantive_edit"],
+    "phase": ["independent_analysis", "serial_consensus"],
+    "target_kind": ["room", "human", "agent", "all"],
+    "state": ["active", "paused", "completed", "cancelled", "missed"],
+    "approval_kind": ["client_auth", "room_confirm"],
+}
+TASK_STATUSES = ["todo", "in_progress", "review", "done", "blocked"]
+AGENT_STATUSES = ["idle", "busy", "waiting_approval", "offline"]
+STRING_LIMITS = {
+    "q": {"minLength": 1, "maxLength": 4000},
+    "room": {"minLength": 1, "maxLength": 80},
+    "handle": {"minLength": 1, "maxLength": 64, "pattern": r"^[A-Za-z][A-Za-z0-9_-]{0,63}$"},
+    "target_handle": {"minLength": 1, "maxLength": 64, "pattern": r"^[A-Za-z][A-Za-z0-9_-]{0,63}$"},
+    "conv_id": {"minLength": 1, "maxLength": 256},
+    "title": {"minLength": 1, "maxLength": 256},
+    "assignee": {"minLength": 1, "maxLength": 256},
+    "assignee_id": {"minLength": 1, "maxLength": 256},
+    "key": {"minLength": 1, "maxLength": 256},
+    "name": {"minLength": 1, "maxLength": 256},
+    "approval_client": {"minLength": 1, "maxLength": 256},
+    "approval_task": {"maxLength": 500},
+    "approval_hint": {"maxLength": 500},
+}
+MESSAGE_CONTENT_TOOLS = frozenset({"send", "send_media", "alarm_in", "alarm_at", "alarm_every", "alarm_on"})
+INT_LIMITS = {
+    "limit": {"minimum": 1, "maximum": 500},
+    "context_used": {"minimum": 0},
+    "context_percent": {"minimum": 0, "maximum": 100},
+    "since": {"minimum": 0},
+    "before": {"minimum": 1},
+    "offset": {"minimum": 0},
+    "after_seconds": {"exclusiveMinimum": 0},
+    "timeout_seconds": {"exclusiveMinimum": 0},
+}
+POSITIVE_INTS = frozenset(
+    "seq from_seq to_seq source_seq message_seq reply_to_seq context_limit "
+    "task_id wf_id version target_passes every_seconds count alarm_id".split()
+)
 ROOMS_URI = "agentdeck://rooms"
 LEGACY_ROOMS_URI = "chatroom://rooms"
 RESOURCES = {"rule": "text/plain", "board": "application/json"}
@@ -32,17 +82,38 @@ RESOURCES = {"rule": "text/plain", "board": "application/json"}
 
 def tool_schema(name, op):
     properties = {}
+    required = op.required.split()
     for key in op.fields:
         kind = FIELD_TYPES.get(key, str)
         field = {"type": JSON_TYPES[kind]}
         if kind is list:
             field.update(items={"type": "string"}, minItems=1)
+        if key == "status":
+            if name.startswith("task_"):
+                field["enum"] = TASK_STATUSES
+            elif name == "status":
+                field["enum"] = AGENT_STATUSES
+        elif key in ENUMS:
+            field["enum"] = ENUMS[key]
+        if kind is str:
+            if key in STRING_LIMITS:
+                field.update(STRING_LIMITS[key])
+            if key == "content":
+                if name in MESSAGE_CONTENT_TOOLS:
+                    field["maxLength"] = 4000
+                if key in required:
+                    field["minLength"] = 1
+        if kind in (int, float):
+            if key in INT_LIMITS:
+                field.update(INT_LIMITS[key])
+            elif key in POSITIVE_INTS:
+                field["minimum"] = 1
         if key in DESCRIPTIONS:
             field["description"] = DESCRIPTIONS[key]
         properties[key] = field
     return {"name": name, "description": op.description,
             "inputSchema": {"type": "object", "properties": properties,
-                            "required": op.required.split(), "additionalProperties": False}}
+                            "required": required, "additionalProperties": False}}
 
 
 class RPCError(Exception):

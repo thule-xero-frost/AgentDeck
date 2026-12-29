@@ -6,6 +6,7 @@ import ntpath
 from urllib.parse import quote
 
 from .. import config, db
+from . import workflow_service
 
 
 def export_json(room_id: int) -> dict:
@@ -26,17 +27,25 @@ def export_json(room_id: int) -> dict:
         tasks = conn.execute(
             "SELECT * FROM room_tasks WHERE room_id=? ORDER BY sort_order,id", args,
         )
-        workflow = conn.execute("SELECT * FROM room_workflows WHERE room_id=?", args).fetchone()
-        messages = conn.execute(
+        wf_rows = conn.execute(
+            "SELECT * FROM room_workflows WHERE room_id=? "
+            "ORDER BY CASE WHEN status IN ('active', 'paused') AND phase != 'completed' "
+            "THEN 0 ELSE 1 END, id DESC",
+            args,
+        ).fetchall()
+        workflows = [workflow_service._serialize(conn, wf_row) for wf_row in wf_rows]
+        msg_rows = conn.execute(
             "SELECT * FROM messages WHERE room_id=? AND deleted_at IS NULL ORDER BY seq", args,
-        )
+        ).fetchall()
+        acks_map = db.fetch_message_acks(conn, [row["seq"] for row in msg_rows])
         return {
             "room": dict(room),
             "members": [dict(row) for row in members],
             "board": [db.serialize_board(row) for row in board],
             "tasks": [db.serialize_task(row) for row in tasks],
-            "workflow": db.serialize_workflow(workflow) if workflow else None,
-            "messages": [db.serialize_message(row) for row in messages],
+            "workflow": db.serialize_workflow(wf_rows[0]) if wf_rows else None,
+            "workflows": workflows,
+            "messages": [db.serialize_message(row, acks_map.get(row["seq"], [])) for row in msg_rows],
         }
 
 
@@ -76,15 +85,20 @@ def export_markdown(room_id: int) -> str:
         lines.append(f"- [{task['status']}] {task['title']}{owner}")
         if task["description"]:
             lines.append("  " + task["description"])
-    workflow = snapshot["workflow"]
-    if workflow:
-        lines.extend(["", "## Workflow", "",
-                      f"{workflow['title']} · {workflow['status']} · {workflow['phase']}",
-                      "", workflow["goal"]])
-        if workflow["participants"]:
-            lines.append("Participants · " + ", ".join(map(str, workflow["participants"])))
-        if workflow["consensus"]:
-            lines.extend(["", workflow["consensus"]])
+    workflows = snapshot.get("workflows") or ([snapshot["workflow"]] if snapshot.get("workflow") else [])
+    if workflows:
+        lines.extend(["", "## Workflows" if len(workflows) > 1 else "## Workflow"])
+        for wf in workflows:
+            lines.extend([
+                "", f"### #{wf['id']} · {wf['title'] or wf['goal']} · {wf['status']} · {wf['phase']}",
+                "", wf["goal"],
+            ])
+            if wf["participants"]:
+                lines.append("Participants · " + ", ".join(map(str, wf["participants"])))
+            if wf.get("consensus_file"):
+                lines.append("Consensus file · " + wf["consensus_file"])
+            if wf["consensus"]:
+                lines.extend(["", wf["consensus"]])
 
     lines.extend(["", "## Messages"])
     for msg in snapshot["messages"]:

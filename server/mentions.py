@@ -52,6 +52,31 @@ _PATH = re.compile(
     re.I,
 )
 _LINE = re.compile(r"#L([1-9]\d{0,8})(?:-L?([1-9]\d{0,8}))?$", re.I)
+_ROUTE_ROOTS = frozenset({
+    "api", "ws", "wss", "v1", "v2", "v3", "oauth", "auth", "rooms", "agents", "workflows",
+    "tasks", "alarms", "alerts", "hooks", "mcp", "update", "settings", "watch", "events",
+    "health", "search", "calendar", "export", "upload", "quota", "doctor", "files", "wake",
+    "board", "signals", "turn-limit", "turn-limits", "scope", "reports", "rule",
+})
+_POSIX_FS_ROOTS = frozenset({
+    "mnt", "var", "etc", "tmp", "opt", "usr", "home", "users", "srv", "root",
+    "bin", "lib", "app", "workspace", "work", "data", "private", "volumes",
+})
+_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,10}$")
+
+
+def _looks_like_posix_file(path: str, *, has_anchor: bool) -> bool:
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return False
+    first = parts[0].lower()
+    if first in _ROUTE_ROOTS:
+        return False
+    if len(parts) == 1:
+        return has_anchor and bool(_EXT_RE.search(parts[0]))
+    if first in _POSIX_FS_ROOTS:
+        return True
+    return has_anchor or bool(_EXT_RE.search(parts[-1]))
 
 
 def extract_file_refs(text: str) -> list[dict]:
@@ -74,13 +99,18 @@ def extract_file_refs(text: str) -> list[dict]:
             if end < start:
                 continue
             path = path[:anchor.start()]
-        if path.lower().startswith("file://"):
+        explicit_file_uri = path.lower().startswith("file://")
+        if explicit_file_uri:
             path = unquote(path[7:])
             if not path.startswith("/"):
                 continue
             if re.match(r"^/[a-zA-Z]:/", path):
                 path = path[1:]
         if path in ("/", "~/") or unsafe_path_syntax(path):
+            continue
+        if not explicit_file_uri and path.startswith("/") and not _looks_like_posix_file(
+            path, has_anchor=start is not None,
+        ):
             continue
         key = (path, start, end)
         if key not in seen:

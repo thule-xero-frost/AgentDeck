@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import ntpath
 import sqlite3
 import stat
 from pathlib import Path
@@ -141,9 +143,118 @@ def write_rule(body: schemas.Rule, room: dict = Depends(get_room)):
     return body
 
 
+def _upload_names(room_id: int) -> dict[str, str]:
+    with db.db_session() as conn:
+        rows = conn.execute(
+            "SELECT path, original_name FROM uploaded_files WHERE room_id=?", (room_id,)
+        ).fetchall()
+    mapping: dict[str, str] = {}
+    for row in rows:
+        mapping[row["path"]] = row["original_name"]
+        mapping[Path(row["path"]).name] = row["original_name"]
+    return mapping
+
+
 @router.get("/{slug}/files", response_model=list[schemas.FileItem])
 def room_files(room: dict = Depends(get_room)):
-    return _files(workspace(room))
+    root = workspace(room)
+    items = _files(root)
+    names = _upload_names(room["id"])
+    for item in items:
+        full = str((root / item["path"]).resolve())
+        orig = names.get(full) or names.get(item["name"])
+        if orig:
+            item["original_name"] = orig
+    return items
+
+
+@router.get("/{slug}/scope")
+def room_scope(room: dict = Depends(get_room)):
+    collab = workspace(room)
+    uploads = workspace(room, uploads=True)
+    with db.db_session() as conn:
+        upload_rows = conn.execute(
+            "SELECT path, original_name, size FROM uploaded_files WHERE room_id=? ORDER BY created_at DESC",
+            (room["id"],),
+        ).fetchall()
+        msg_rows = conn.execute(
+            "SELECT seq, file_refs, media_items FROM messages "
+            "WHERE room_id=? AND deleted_at IS NULL AND (file_refs!='[]' OR media_items!='[]') "
+            "ORDER BY seq DESC LIMIT 500",
+            (room["id"],),
+        ).fetchall()
+
+    shared_paths: set[str] = set()
+    shared: list[dict] = []
+    for row in upload_rows:
+        p = Path(row["path"])
+        if p.exists() and p.is_file() and not config.is_sensitive_path(p):
+            resolved = str(p.resolve())
+            shared_paths.add(resolved.casefold())
+            shared.append({
+                "path": resolved,
+                "name": p.name,
+                "original_name": row["original_name"],
+                "kind": config.classify_media_ext(p),
+                "size": p.stat().st_size,
+                "source": "shared",
+            })
+
+    # Include any files placed directly under uploads/(media|files) even before uploaded_files existed.
+    for sub in ("media", "files"):
+        sub_dir = uploads / sub
+        if sub_dir.is_dir():
+            for item in _files(sub_dir):
+                full = str((sub_dir / item["path"]).resolve())
+                if full.casefold() not in shared_paths:
+                    shared_paths.add(full.casefold())
+                    shared.append({**item, "path": full, "source": "shared"})
+
+    artifacts: list[dict] = []
+    for item in _files(collab):
+        full = str((collab / item["path"]).resolve())
+        if full.casefold() in shared_paths:
+            continue
+        artifacts.append({**item, "path": full, "rel_path": item["path"], "source": "artifact"})
+
+    referenced: list[dict] = []
+    seen_refs: set[str] = set()
+    for row in msg_rows:
+        for col in ("file_refs", "media_items"):
+            for entry in json.loads(row[col]):
+                raw_path = entry.get("path", "")
+                if not raw_path or config.is_sensitive_path(raw_path):
+                    continue
+                key = raw_path.replace("\\", "/").casefold()
+                if key in seen_refs:
+                    continue
+                try:
+                    resolved = Path(raw_path).expanduser().resolve()
+                    res_key = str(resolved).casefold()
+                    if res_key in shared_paths or resolved.is_relative_to(collab):
+                        continue
+                    exists = resolved.is_file()
+                except (OSError, ValueError, RuntimeError):
+                    exists = False
+                seen_refs.add(key)
+                referenced.append({
+                    "path": raw_path,
+                    "name": entry.get("original_name") or ntpath.basename(raw_path) or raw_path,
+                    "kind": config.classify_media_ext(raw_path),
+                    "exists": exists,
+                    "message_seq": row["seq"],
+                    "source": "referenced",
+                })
+
+    return {
+        "collab_dir": str(collab),
+        "uploads_dir": str(uploads),
+        "categories": {
+            "shared": shared,
+            "artifacts": artifacts,
+            "referenced": referenced,
+        },
+    }
 
 
 @router.get("/{slug}/reports", response_model=list[schemas.FileItem])

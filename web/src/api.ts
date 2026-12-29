@@ -7,10 +7,12 @@ type Method = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
 
 export class ApiError extends Error {
   readonly status: number
-  constructor(status: number, message: string) {
+  readonly detail?: unknown
+  constructor(status: number, message: string, detail?: unknown) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.detail = detail
   }
 }
 
@@ -48,8 +50,24 @@ async function request(path: string, method: Method, body?: unknown, query?: Que
     // FastAPI validation details can include submitted secrets. Never echo the input.
     const error = await response.json().catch(() => null)
     const detail = error?.detail
-    const message = Array.isArray(detail) ? detail.map(item => item?.msg).filter(Boolean).join(', ') : detail
-    throw new ApiError(response.status, typeof message === 'string' && message ? message : 'HTTP ' + response.status)
+    let message: unknown = detail
+    if (Array.isArray(detail)) {
+      message = detail.map((item: { loc?: unknown[]; msg?: unknown }) => {
+        const msg = typeof item?.msg === 'string' ? item.msg : ''
+        if (!msg) return ''
+        const loc = Array.isArray(item?.loc)
+          ? item.loc.filter(part => part !== 'body' && part !== 'query').map(String).join('.')
+          : ''
+        return loc ? `${loc}: ${msg}` : msg
+      }).filter(Boolean).join(', ')
+    } else if (detail && typeof detail === 'object' && 'message' in detail) {
+      message = String((detail as { message?: unknown }).message ?? '')
+    }
+    throw new ApiError(
+      response.status,
+      typeof message === 'string' && message ? message : 'HTTP ' + response.status,
+      detail,
+    )
   }
   return response
 }
@@ -87,6 +105,7 @@ export const api = {
   rule: (slug: string) => get<T.Rule>(room(slug) + '/rule'),
   setRule: (slug: string, content: string) => json<T.Rule>(room(slug) + '/rule', 'PUT', { content }),
   files: (slug: string) => get<T.FileItem[]>(room(slug) + '/files'),
+  roomScope: (slug: string) => get<T.RoomScope>(room(slug) + '/scope'),
   reports: (slug: string) => get<T.FileItem[]>(room(slug) + '/reports'),
   exportUrl: (slug: string, format: 'md' | 'json' = 'md') => url(room(slug) + '/export', { format }),
   exportJson: (slug: string) => get<T.RoomExport>(room(slug) + '/export', { format: 'json' }),
@@ -104,6 +123,11 @@ export const api = {
     post<T.Message>(room(slug) + '/messages/agent', body),
   pin: (slug: string, seq: number, pinned = true) =>
     json<T.Message>(room(slug) + '/messages/' + seq + '/pin', pinned ? 'POST' : 'DELETE'),
+  retryDelivery: (slug: string, seq: number, conv_id?: string) =>
+    post<T.MessageAck[]>(room(slug) + '/messages/' + seq + '/retry-delivery', conv_id ? { conv_id } : {}),
+  turnLimits: (slug: string) => get<T.TurnLimit[]>(room(slug) + '/turn-limits'),
+  resolveTurnLimit: (slug: string, body: { chain_key: string; action: 'continue' | 'stop'; extra_turns?: number }) =>
+    post<T.TurnLimit & { ok: boolean; action: 'continue' | 'stop' }>(room(slug) + '/turn-limit/resolve', body),
   upload: (slug: string, file: File) => {
     const form = new FormData()
     form.append('file', file)
@@ -124,7 +148,8 @@ export const api = {
     post<T.Agent>('/agents/status', { conv_id, status, ...context }),
   agentContext: (conv_id: string, context: Partial<T.ContextUsage>) =>
     post<T.Agent>('/agents/context', { conv_id, ...context }),
-  unread: (id: string, room?: string, limit?: number) => get<T.Unread>(agent(id) + '/unread', { room, limit }),
+  unread: (id: string, room?: string, limit?: number, order?: 'latest' | 'oldest') =>
+    get<T.Unread>(agent(id) + '/unread', { room, limit, order }),
   ack: (id: string, seq: number, room?: string, conv_id?: string) =>
     post<Ok & { last_read_seq: number }>(agent(id) + '/ack', { seq, room, conv_id }),
   pending: (id: string) => get<T.PendingMessage[]>(agent(id) + '/pending'),
@@ -138,6 +163,8 @@ export const api = {
   tasks: (slug: string, query?: { status?: T.TaskStatus; assignee?: string }) =>
     get<T.Task[]>(room(slug) + '/tasks', query),
   createTask: (slug: string, body: T.TaskCreate) => post<T.Task>(room(slug) + '/tasks', body),
+  claimTask: (slug: string, id: number, body?: T.TaskClaim) =>
+    post<T.Task>(room(slug) + '/tasks/' + id + '/claim', body ?? {}),
   updateTask: (slug: string, id: number, body: T.TaskPatch) => patch<T.Task>(room(slug) + '/tasks/' + id, body),
   deleteTask: (slug: string, id: number) => remove(room(slug) + '/tasks/' + id),
   workflows: (slug: string) => get<T.Workflow[]>(room(slug) + '/workflows'),
@@ -182,8 +209,14 @@ export const api = {
   restartServer: () => post<T.UpdateRestartResponse>('/update/restart'),
 }
 
-export function connectEvents(onEvent: (event: T.ServerEvent) => void, room?: string, onError?: (event: Event) => void) {
+export function connectEvents(
+  onEvent: (event: T.ServerEvent) => void,
+  room?: string,
+  onError?: (event: Event) => void,
+  onOpen?: (event: Event) => void,
+) {
   const source = new EventSource(url('/events', { room }))
+  source.onopen = onOpen ?? null
   source.onmessage = event => {
     let data: unknown
     try {

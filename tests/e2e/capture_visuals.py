@@ -85,10 +85,10 @@ def _seed_demo_data(base: str, rooms_dir: Path) -> dict[str, str]:
     _api(base, "PATCH", "/api/rooms/general", {"name": "主研发协作室", "description": "Windows 多 Agent 架构评审与并行交付"})
     _api(base, "POST", "/api/rooms", {"slug": "release-ops", "name": "发布与压测", "description": "自动化测试、性能基准与发版清单"})
 
-    # 3. Join three agents + report rich context & Claude quota
+    # 3. Join three agents + report rich context, waiting_approval detail & Claude quota
     agents = [
         ("agy-conv-001", "Gemini", "antigravity", "Gemini 3 Pro", 214000, 524288, "idle"),
-        ("codex-conv-002", "Codex", "codex", "gpt-6.3-astra", 97200, 258000, "busy"),
+        ("codex-conv-002", "Codex", "codex", "gpt-6.3-astra", 97200, 258000, "waiting_approval"),
         ("claude-conv-003", "Opus", "claude", "claude-opus-4", 182000, 400000, "idle"),
     ]
     for cid, handle, platform, model, used, limit, status in agents:
@@ -98,18 +98,21 @@ def _seed_demo_data(base: str, rooms_dir: Path) -> dict[str, str]:
             "/api/rooms/general/join",
             {"conv_id": cid, "handle": handle, "platform": platform, "model": model},
         )
-        _api(
-            base,
-            "POST",
-            "/api/agents/status",
-            {
-                "conv_id": cid,
-                "status": status,
-                "context_used": used,
-                "context_limit": limit,
-                "context_percent": round((used / limit) * 100.0, 1),
-            },
-        )
+        status_body: dict = {
+            "conv_id": cid,
+            "status": status,
+            "context_used": used,
+            "context_limit": limit,
+            "context_percent": round((used / limit) * 100.0, 1),
+        }
+        if status == "waiting_approval":
+            status_body.update({
+                "approval_client": "Codex",
+                "approval_task": "运行端到端验证脚本",
+                "approval_hint": "请切回 Codex 窗口点击批准后返回",
+                "approval_kind": "client_auth",
+            })
+        _api(base, "POST", "/api/agents/status", status_body)
     _api(
         base,
         "POST",
@@ -186,6 +189,8 @@ def _seed_demo_data(base: str, rooms_dir: Path) -> dict[str, str]:
         "</body></html>",
         encoding="utf-8",
     )
+    pdf_path = gen_dir / "release-review-v2.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n")
 
     # 5. Board items
     _api(
@@ -209,6 +214,9 @@ def _seed_demo_data(base: str, rooms_dir: Path) -> dict[str, str]:
         {"content": "@all 请各自独立检查 Windows 原生安全边界、FTS5 检索和 MCP stdio 帧纯度，完成后汇总进 `architecture-review.md` 并进入串行共识。"},
         human_headers,
     )[0]
+    # Update m1 receipts so Chat displays distinct Acked / Queued / Pending states
+    _api(base, "POST", "/api/agents/agy-conv-001/ack", {"seq": m1["seq"], "room": "general"})
+    _api(base, "POST", "/api/wake/delivered", {"conv_id": "codex-conv-002", "seq": m1["seq"]})
     m2 = _api(
         base,
         "POST",
@@ -218,7 +226,7 @@ def _seed_demo_data(base: str, rooms_dir: Path) -> dict[str, str]:
             "handle": "Gemini",
             "reply_to_seq": m1["seq"],
             "content": (
-                "已完成架构与安全边界复核，结论已写入报告 `" + str(md_path) + "`。\n\n"
+                "已完成架构与安全边界复核（含 `/api/events`、`/watch`、`/settings` 路由核查），结论已写入报告 `" + str(md_path) + "`。\n\n"
                 "- **认证隔离**：零 Cookie，RAM 限时解锁支持一键锁定与改密自动吊销。\n"
                 "- **路径隔离**：实测拦截 NTFS 联接与 `::$DATA` 备用数据流。\n\n"
                 "```python\n"
@@ -270,22 +278,48 @@ def _seed_demo_data(base: str, rooms_dir: Path) -> dict[str, str]:
         },
     )
 
-    # 7. Tasks across columns
+    # 7. Tasks across columns (including an unassigned card showing atomic Claim button)
     task_specs = [
-        ("验证 Windows Hello 平台密钥注册", "todo", "high", "Human", m1["seq"], None),
+        ("验证 Windows Hello 平台密钥注册", "todo", "high", None, m1["seq"], None),
         ("完成 Edge 桌面与移动端视觉验收", "in_progress", "urgent", "Gemini", m2["seq"], str(md_path)),
         ("审查 Toast 与 Explorer 防注入补丁", "review", "high", "Opus", m3["seq"], str(diff_path)),
         ("实现 35 个 MCP stdio 工具与帧纯度测试", "done", "medium", "Codex", None, str(csv_path)),
     ]
     for title, status, priority, assignee, seq, fpath in task_specs:
-        body: dict = {"title": title, "status": status, "priority": priority, "assignee": assignee}
+        body: dict = {"title": title, "status": status, "priority": priority}
+        if assignee is not None:
+            body["assignee"] = assignee
         if seq:
             body["source_seq"] = seq
         if fpath:
             body["file_path"] = fpath
         _api(base, "POST", "/api/rooms/general/tasks", body)
 
-    # 8. Active Independent -> Consensus Workflow
+    # 8. Historical Completed Workflow #1 + Active Consensus Workflow #2
+    wf_old = _api(
+        base,
+        "POST",
+        "/api/rooms/general/workflows",
+        {
+            "title": "早期版本基线评审（历史归档）",
+            "goal": "确认 v0.1.0 基础能力并归档历史记录",
+            "participants": ["agy-conv-001"],
+            "target_passes": 1,
+        },
+    )
+    wf_old = _api(
+        base,
+        "POST",
+        f"/api/rooms/general/workflows/{wf_old['id']}/submit",
+        {"conv_id": "agy-conv-001", "phase": "independent_analysis", "version": wf_old["version"], "content": "初版审计通过。", "notify": False},
+    )
+    _api(
+        base,
+        "POST",
+        f"/api/rooms/general/workflows/{wf_old['id']}/submit",
+        {"conv_id": "agy-conv-001", "phase": "serial_consensus", "version": wf_old["version"], "content": "已定稿归档。", "verdict": "clean_pass", "notify": False},
+    )
+
     wf = _api(
         base,
         "POST",
@@ -307,7 +341,7 @@ def _seed_demo_data(base: str, rooms_dir: Path) -> dict[str, str]:
             base,
             "POST",
             f"/api/rooms/general/workflows/{wf['id']}/submit",
-            {"conv_id": cid, "phase": "independent_analysis", "version": ver, "content": note, "artifact_path": str(md_path)},
+            {"conv_id": cid, "phase": "independent_analysis", "version": ver, "content": note, "artifact_path": str(md_path), "notify": False},
         )
         ver = wf["version"]
     wf = _api(
@@ -320,6 +354,7 @@ def _seed_demo_data(base: str, rooms_dir: Path) -> dict[str, str]:
             "version": ver,
             "content": "共识第 1 轮复核无实质修改，交接给 @Codex。",
             "verdict": "clean_pass",
+            "notify": False,
         },
     )
 
@@ -491,7 +526,7 @@ def main() -> int:
                 page.screenshot(path=str(out4))
                 captured.append(out4.name)
 
-                # 05: Workflow Independent -> Consensus Stepper
+                # 05: Workflow Independent -> Consensus Stepper (top + scrolled bottom form)
                 page.locator("nav.views button", has_text="工作流").click()
                 page.wait_for_selector(".stepper", timeout=8000)
                 page.wait_for_timeout(300)
@@ -499,6 +534,13 @@ def main() -> int:
                 out5 = PREVIEW_DIR / "05_desktop_workflow_runner.png"
                 page.screenshot(path=str(out5))
                 captured.append(out5.name)
+
+                page.evaluate("() => { const el = document.querySelector('.panel-content'); if (el) el.scrollTop = el.scrollHeight; }")
+                page.wait_for_timeout(300)
+                _assert_no_overflow(page, "05b_desktop_workflow_form")
+                out5b = PREVIEW_DIR / "05b_desktop_workflow_form.png"
+                page.screenshot(path=str(out5b))
+                captured.append(out5b.name)
 
                 # 06: Alarms & Named Event Signals Manager
                 page.locator("nav.views button", has_text="提醒").click()
@@ -508,6 +550,33 @@ def main() -> int:
                 out6a = PREVIEW_DIR / "06_desktop_alarms_manager.png"
                 page.screenshot(path=str(out6a))
                 captured.append(out6a.name)
+
+                # 06b: Workspace Files Scope + PDF Preview Fallback
+                page.locator("nav.views button", has_text="文件").click()
+                page.wait_for_selector(".scope-box", timeout=8000)
+                page.wait_for_timeout(300)
+                page.locator(".file-chip", has_text="release-review-v2.pdf").click()
+                page.wait_for_selector(".preview-drawer", timeout=8000)
+                page.wait_for_timeout(300)
+                _assert_no_overflow(page, "06b_desktop_files_scope_pdf")
+                out6b = PREVIEW_DIR / "06b_desktop_files_scope_pdf.png"
+                page.screenshot(path=str(out6b))
+                captured.append(out6b.name)
+                page.locator(".preview-drawer .panel-header button", has_text="关闭").click()
+                page.wait_for_timeout(200)
+
+                # 06c: Invite Modal (Platform, Actual Port, Workspace Scope, Test Mention)
+                page.locator("aside.sidebar button", has_text="邀请助手").click()
+                page.wait_for_selector("dialog.modal[open]", timeout=8000)
+                page.locator("dialog.modal[open] input[placeholder='Reviewer']").fill("Gemini")
+                page.wait_for_timeout(350)
+                _assert_no_overflow(page, "06c_desktop_invite_modal")
+                out6c = PREVIEW_DIR / "06c_desktop_invite_modal.png"
+                page.screenshot(path=str(out6c))
+                captured.append(out6c.name)
+                page.locator("dialog.modal[open] .panel-header button").last.click()
+                page.wait_for_selector("dialog.modal[open]", state="detached", timeout=5000)
+                page.wait_for_timeout(200)
 
                 # 07: Switch to Light Theme & open Cross-Room FTS5 Search Modal
                 page.locator("aside.sidebar footer button", has_text="主题").click()
@@ -568,19 +637,28 @@ def main() -> int:
                 mpage.wait_for_selector(".message-list .message", timeout=10000)
                 mpage.wait_for_selector(".sidebar .member", state="attached", timeout=10000)
                 mpage.wait_for_selector(".sidebar .gauge", state="attached", timeout=10000)
+                # Scroll mobile chat to #1 Human message so right-aligned receipt badges are visible in frame
+                mpage.evaluate("() => { const el = document.querySelector('.message-list'); if (el) el.scrollTop = 0; }")
                 mpage.wait_for_timeout(400)
                 _assert_no_overflow(mpage, "09_mobile_chat")
                 out8 = PREVIEW_DIR / "09_mobile_chat.png"
                 mpage.screenshot(path=str(out8))
                 captured.append(out8.name)
 
-                # 10: Open Mobile Sidebar Drawer (shows sidebar Update badge)
+                # 10: Open Mobile Sidebar Drawer (top: waiting_approval + bottom: Update badge)
                 mpage.locator("button.mobile[aria-controls='sidebar']").click()
                 mpage.wait_for_timeout(350)
                 _assert_no_overflow(mpage, "10_mobile_sidebar_drawer")
                 out9 = PREVIEW_DIR / "10_mobile_sidebar_drawer.png"
                 mpage.screenshot(path=str(out9))
                 captured.append(out9.name)
+
+                mpage.evaluate("() => { const el = document.querySelector('#sidebar'); if (el) el.scrollTop = el.scrollHeight; }")
+                mpage.wait_for_timeout(300)
+                _assert_no_overflow(mpage, "10b_mobile_sidebar_bottom")
+                out9b = PREVIEW_DIR / "10b_mobile_sidebar_bottom.png"
+                mpage.screenshot(path=str(out9b))
+                captured.append(out9b.name)
 
                 # 11: Mobile Settings -> Updates Tab (opens directly on Updates when update available)
                 mpage.locator("aside.sidebar footer button.settings-btn").click()
@@ -590,6 +668,25 @@ def main() -> int:
                 out10 = PREVIEW_DIR / "11_mobile_updates.png"
                 mpage.screenshot(path=str(out10))
                 captured.append(out10.name)
+                mpage.locator("dialog.modal[open] .panel-header button").last.click()
+                mpage.wait_for_selector("dialog.modal[open]", state="detached", timeout=5000)
+                mpage.wait_for_timeout(200)
+
+                # 12: Mobile Workflows Tab (top history + scrolled bottom submit form)
+                mpage.locator("nav.views button", has_text="工作流").click()
+                mpage.wait_for_selector(".stepper", timeout=8000)
+                mpage.wait_for_timeout(350)
+                _assert_no_overflow(mpage, "12_mobile_workflows")
+                out11 = PREVIEW_DIR / "12_mobile_workflows.png"
+                mpage.screenshot(path=str(out11))
+                captured.append(out11.name)
+
+                mpage.evaluate("() => { const el = document.querySelector('.panel-content'); if (el) el.scrollTop = el.scrollHeight; }")
+                mpage.wait_for_timeout(300)
+                _assert_no_overflow(mpage, "12b_mobile_workflow_form")
+                out11b = PREVIEW_DIR / "12b_mobile_workflow_form.png"
+                mpage.screenshot(path=str(out11b))
+                captured.append(out11b.name)
 
                 mctx.close()
                 browser.close()
