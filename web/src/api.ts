@@ -176,6 +176,10 @@ export const api = {
   hookStatus: (target?: T.HookTarget, path?: string) => get<T.HookStatus>('/hooks/status', { target, path }),
   installHooks: (body: T.HookChange) => post<T.HookResult>('/hooks/install', body),
   mcpConfig: () => get<T.McpConfig>('/mcp/config'),
+  updateStatus: () => get<T.UpdateStatus>('/update/status'),
+  checkUpdates: (force = true) => post<T.UpdateStatus>('/update/check', { force }),
+  applyUpdate: (auto_restart = true) => post<T.UpdateStatus>('/update/apply', { auto_restart }),
+  restartServer: () => post<T.UpdateRestartResponse>('/update/restart'),
 }
 
 export function connectEvents(onEvent: (event: T.ServerEvent) => void, room?: string, onError?: (event: Event) => void) {

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from server import config
+from server.services import update_service, win_native
 
 DEFAULT_STARTUP_TIMEOUT = float(
     os.getenv("AGENTDECK_STARTUP_TIMEOUT")
@@ -182,6 +183,80 @@ def is_server_alive(host: str = "127.0.0.1", port: int = 42917, timeout: float =
         return False
 
 
+def wait_for_pid_exit(pid: int, timeout: float = 20.0) -> bool:
+    """Wait for a prior AgentDeck process to terminate before binding the port."""
+    if type(pid) is not int or pid <= 0 or pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            WAIT_OBJECT_0 = 0x00000000
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not handle:
+                return True
+            try:
+                res = kernel32.WaitForSingleObject(handle, max(100, int(timeout * 1000)))
+                return res == WAIT_OBJECT_0
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def build_tray_restart_command(
+    host: str, port: int, *, wait_pid: int | None = None, open_on_start: bool = False
+) -> list[str]:
+    cmd = [
+        sys.executable,
+        str(config.PROJECT_ROOT / "cli" / "chatroom.py"),
+        "tray",
+        "--host",
+        host,
+        "--port",
+        str(port),
+    ]
+    if not open_on_start:
+        cmd.append("--no-open")
+    target_pid = wait_pid if wait_pid is not None else os.getpid()
+    if target_pid > 0:
+        cmd.extend(["--wait-pid", str(target_pid)])
+    return cmd
+
+
+def spawn_tray_restart(
+    host: str, port: int, *, wait_pid: int | None = None, open_on_start: bool = False
+) -> subprocess.Popen:
+    """Spawn a detached replacement tray process that waits for this PID to exit."""
+    cmd = build_tray_restart_command(
+        host, port, wait_pid=wait_pid, open_on_start=open_on_start
+    )
+    kwargs: dict[str, Any] = {
+        "cwd": str(config.PROJECT_ROOT),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    return subprocess.Popen(cmd, **kwargs)
+
+
 def _log_tray_error(exc: BaseException) -> Path:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     log_path = config.DATA_DIR / "tray.log"
@@ -304,9 +379,21 @@ def _is_toast_enabled(_item: Any = None) -> bool:
     return bool(config.load_settings().get("toast_enabled", True))
 
 
-def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool = True) -> None:
+def run_tray(
+    host: str = "127.0.0.1",
+    port: int = 42917,
+    *,
+    open_on_start: bool = True,
+    wait_pid: int | None = None,
+) -> None:
     """Start local AgentDeck server and attach a Windows system tray icon."""
     url = local_ui_url(port)
+
+    if wait_pid:
+        wait_for_pid_exit(wait_pid, timeout=20.0)
+        port_deadline = time.monotonic() + 5.0
+        while time.monotonic() < port_deadline and is_server_alive(host, port, timeout=0.4):
+            time.sleep(0.15)
 
     # If AgentDeck is already running on this port, simply open/focus the UI window.
     if is_server_alive(host, port):
@@ -315,13 +402,36 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
         return
 
     managed = ManagedServer(host=host, port=port)
+    restarting = threading.Event()
+
+    def _notify_tray(title: str, body: str) -> None:
+        try:
+            win_native.send_toast_notification(title, "AgentDeck", body)
+        except Exception:
+            pass
 
     try:
         import pystray
     except Exception:
+        stop_event = threading.Event()
+
+        def _headless_restart() -> None:
+            if restarting.is_set():
+                return
+            restarting.set()
+            try:
+                spawn_tray_restart(host, port, open_on_start=False)
+            except Exception as exc:
+                restarting.clear()
+                _log_tray_error(exc)
+                return
+            stop_event.set()
+
+        update_service.register_restart_handler("tray", _headless_restart)
         try:
             managed.start()
         except Exception as exc:
+            update_service.register_restart_handler("external", None)
             log_path = _log_tray_error(exc)
             _show_error_dialog("AgentDeck 启动失败", f"{exc}\n\n日志文件：{log_path}")
             raise
@@ -329,18 +439,39 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
             open_web_ui(port, app_mode=True)
         print(f"AgentDeck running at {url} (tray unavailable; press Ctrl+C to stop)", flush=True)
         try:
-            while True:
-                time.sleep(0.5)
+            while not stop_event.is_set():
+                stop_event.wait(0.5)
         except KeyboardInterrupt:
             return
         finally:
+            update_service.register_restart_handler("external", None)
             managed.stop()
+        return
 
     ready = threading.Event()
+    icon_ref: list[Any] = []
 
     def _open_when_ready(app_mode: bool) -> None:
         if ready.wait(timeout=DEFAULT_STARTUP_TIMEOUT):
             open_web_ui(port, app_mode=app_mode)
+
+    def _cold_restart() -> None:
+        if restarting.is_set():
+            return
+        restarting.set()
+        ready.clear()
+        if icon_ref:
+            icon_ref[0].title = f"AgentDeck (Restarting {url}...)"
+        try:
+            spawn_tray_restart(host, port, open_on_start=False)
+        except Exception as exc:
+            restarting.clear()
+            ready.set()
+            log_path = _log_tray_error(exc)
+            _show_error_dialog("AgentDeck 重启失败", f"{exc}\n\n日志文件：{log_path}")
+            return
+        if icon_ref:
+            icon_ref[0].stop()
 
     def on_open_app(icon: Any, item: Any) -> None:
         threading.Thread(target=_open_when_ready, args=(True,), daemon=True).start()
@@ -354,19 +485,38 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
     def on_open_rooms(icon: Any, item: Any) -> None:
         _open_rooms_folder()
 
-    def on_restart(icon: Any, item: Any) -> None:
-        def _do_restart() -> None:
-            ready.clear()
-            try:
-                icon.title = f"AgentDeck (Restarting {url}...)"
-                managed.restart()
-                ready.set()
-                icon.title = f"AgentDeck ({url})"
-            except Exception as exc:
-                log_path = _log_tray_error(exc)
-                _show_error_dialog("AgentDeck 重启失败", f"{exc}\n\n日志文件：{log_path}")
+    def on_check_updates(icon: Any, item: Any) -> None:
+        def _do_check() -> None:
+            status = update_service.check_for_updates(force=True)
+            if status.get("update_available"):
+                latest = status.get("latest_commit_short") or "new"
+                msg = status.get("latest_message") or ""
+                icon.title = f"AgentDeck ({url} · Update {latest})"
+                _notify_tray("Update Available", f"New version {latest}: {msg}".strip())
+            elif status.get("state") == "offline":
+                _notify_tray("Update Check", "Network unavailable; cannot reach GitHub.")
+            elif status.get("state") == "rate_limited":
+                _notify_tray("Update Check", "GitHub API rate limit reached; retry later.")
+            else:
+                _notify_tray("Update Check", f"AgentDeck {status.get('current_version')} is up to date.")
 
-        threading.Thread(target=_do_restart, daemon=True).start()
+        threading.Thread(target=_do_check, name="agentdeck-tray-check-update", daemon=True).start()
+
+    def on_update_now(icon: Any, item: Any) -> None:
+        def _do_update() -> None:
+            try:
+                icon.title = f"AgentDeck (Updating {url}...)"
+                result = update_service.start_update(auto_restart=True, background=False)
+                if result.get("state") == "error":
+                    icon.title = f"AgentDeck ({url})"
+                    _notify_tray("Update Failed", str(result.get("error") or "Update failed"))
+            except update_service.UpdateConflictError:
+                _notify_tray("Update In Progress", "An update is already running.")
+
+        threading.Thread(target=_do_update, name="agentdeck-tray-update", daemon=True).start()
+
+    def on_restart(icon: Any, item: Any) -> None:
+        threading.Thread(target=_cold_restart, name="agentdeck-tray-restart", daemon=True).start()
 
     def on_quit(icon: Any, item: Any) -> None:
         icon.stop()
@@ -378,6 +528,8 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Open Rooms Workspace", on_open_rooms),
         pystray.MenuItem("Windows Toast Notifications", _toggle_toast, checked=_is_toast_enabled),
+        pystray.MenuItem("Check for Updates", on_check_updates),
+        pystray.MenuItem("Update & Restart", on_update_now),
         pystray.MenuItem("Restart Local Server", on_restart),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Quit AgentDeck", on_quit),
@@ -388,6 +540,8 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
         f"AgentDeck (Starting {url}...)",
         menu,
     )
+    icon_ref.append(icon)
+    update_service.register_restart_handler("tray", _cold_restart)
 
     def _setup(tray_icon: Any) -> None:
         tray_icon.visible = True
@@ -407,6 +561,7 @@ def run_tray(host: str = "127.0.0.1", port: int = 42917, *, open_on_start: bool 
     try:
         icon.run(setup=_setup)
     finally:
+        update_service.register_restart_handler("external", None)
         managed.stop()
 
 

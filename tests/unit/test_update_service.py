@@ -1,0 +1,422 @@
+"""Unit and API tests for AgentDeck update checks, safe installation, and restart handoff."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from email.message import Message as EmailMessage
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from server import config
+from server.app import create_app
+from server.services import quota_service, update_service, win_native
+
+ORIGIN = "http://localhost:8765"
+SHA_OLD = "1111111111111111111111111111111111111111"
+SHA_NEW = "2222222222222222222222222222222222222222"
+
+
+@pytest.fixture(autouse=True)
+def isolate_update_state(core, tmp_path, monkeypatch):
+    project_root = tmp_path / "repo"
+    project_root.mkdir(parents=True, exist_ok=True)
+    (project_root / "pyproject.toml").write_text(
+        '[project]\nname = "agentdeck"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(config, "PROJECT_ROOT", project_root)
+    monkeypatch.setenv("AGENTDECK_DISABLE_AUTO_UPDATE_CHECK", "1")
+    monkeypatch.setenv("AGENTDECK_GIT_BIN", "")
+    monkeypatch.setenv("AGENTDECK_NPM_BIN", "")
+    update_service.reset_runtime_state()
+    update_service.register_restart_handler("external", None)
+    yield project_root
+    update_service.reset_runtime_state()
+    update_service.register_restart_handler("external", None)
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes, headers: dict[str, str] | None = None, status: int = 200):
+        self._buf = io.BytesIO(body)
+        self.status = status
+        self.headers = EmailMessage()
+        for k, v in (headers or {}).items():
+            self.headers[k] = v
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _make_zip(path: Path, entries: dict[str, bytes], *, symlink_entry: str | None = None) -> Path:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+        if symlink_entry is not None:
+            info = zipfile.ZipInfo(symlink_entry)
+            info.external_attr = (0o120777 << 16)
+            zf.writestr(info, b"/etc/passwd")
+    return path
+
+
+def test_github_url_and_redirect_ssrf_allowlist():
+    for ok_url in (
+        "https://api.github.com/repos/thule-xero-frost/AgentDeck/commits/main",
+        "https://github.com/thule-xero-frost/AgentDeck",
+        "https://codeload.github.com/thule-xero-frost/AgentDeck/legacy.zip/refs/heads/main",
+        "https://objects.githubusercontent.com/github-production-release-asset/foo",
+    ):
+        assert update_service._validate_github_url(ok_url) == ok_url
+
+    for bad_url in (
+        "http://api.github.com/repos/a/b",
+        "file:///C:/Windows/System32/drivers/etc/hosts",
+        "https://127.0.0.1/api",
+        "https://evil.example/zip",
+        "https://user:pass@api.github.com/repos/a/b",
+        "https://api.github.com:8443/repos/a/b",
+    ):
+        with pytest.raises(ValueError):
+            update_service._validate_github_url(bad_url)
+
+    handler = update_service._SafeGitHubRedirectHandler()
+    req = urllib.request.Request(
+        "https://api.github.com/repos/thule-xero-frost/AgentDeck/zipball/main",
+        headers={"If-None-Match": '"abc"'},
+    )
+    for bad_target in ("http://127.0.0.1:42917/api/health", "https://evil.test/x.zip", "file:///etc/passwd"):
+        with pytest.raises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, bad_target)
+
+    redirected = handler.redirect_request(
+        req, None, 302, "Found", {},
+        "https://codeload.github.com/thule-xero-frost/AgentDeck/legacy.zip/main",
+    )
+    assert redirected is not None
+    assert redirected.full_url.startswith("https://codeload.github.com/")
+    assert not redirected.has_header("If-none-match")
+
+
+def test_branch_validation_rejects_flag_injection():
+    assert update_service._validate_branch_name("main") == "main"
+    assert update_service._validate_branch_name("release/v1.0") == "release/v1.0"
+    for bad in ("--upload-pack=calc", "-u", "../main", "a//b", "branch.lock", ""):
+        with pytest.raises(ValueError):
+            update_service._validate_branch_name(bad)
+
+
+def test_safe_extract_zip_rejects_traversal_ads_device_symlink_and_bomb(tmp_path, monkeypatch):
+    bad_cases = [
+        ({"owner-repo-1/../../escape.txt": b"evil"}, None),
+        ({"/abs/escape.txt": b"evil"}, None),
+        ({"C:/Windows/escape.txt": b"evil"}, None),
+        ({"owner-repo-1/server/a:ads.txt": b"evil"}, None),
+        ({"owner-repo-1/server/CON.txt": b"evil"}, None),
+        ({"owner-repo-1/server/ok.py": b"ok"}, "owner-repo-1/server/link"),
+    ]
+    for idx, (entries, symlink) in enumerate(bad_cases):
+        zp = _make_zip(tmp_path / f"bad_{idx}.zip", entries, symlink_entry=symlink)
+        stage = tmp_path / f"stage_{idx}"
+        stage.mkdir()
+        with pytest.raises(ValueError):
+            update_service._safe_extract_zip(zp, stage)
+
+    # Zip bomb protection (exceeds MAX_EXTRACTED_BYTES)
+    monkeypatch.setattr(update_service, "MAX_EXTRACTED_BYTES", 1024)
+    bomb = _make_zip(tmp_path / "bomb.zip", {"owner-repo-1/big.txt": b"A" * 4096})
+    stage_bomb = tmp_path / "stage_bomb"
+    stage_bomb.mkdir()
+    with pytest.raises(ValueError, match="maximum extracted size"):
+        update_service._safe_extract_zip(bomb, stage_bomb)
+
+
+def test_zip_overlay_preserves_protected_data_rooms_venv_and_records_baseline(isolate_update_state, tmp_path, monkeypatch):
+    root = isolate_update_state
+    # Populate protected sentinel files inside project root AND custom DATA_DIR/ROOMS_DIR
+    (root / "data").mkdir(parents=True, exist_ok=True)
+    (root / "data" / "agentdeck.db").write_bytes(b"KEEP-LOCAL-DB")
+    (root / "data" / "settings.json").write_text('{"theme":"glass"}', encoding="utf-8")
+    (root / "rooms" / "general").mkdir(parents=True, exist_ok=True)
+    (root / "rooms" / "general" / "keep.txt").write_text("USER-ROOM-FILE", encoding="utf-8")
+    (root / ".venv" / "Scripts").mkdir(parents=True, exist_ok=True)
+    (root / ".venv" / "Scripts" / "python.exe").write_bytes(b"KEEP-VENV")
+    (root / ".env").write_text("SECRET=1", encoding="utf-8")
+    (root / "web" / "dist").mkdir(parents=True, exist_ok=True)
+    (root / "web" / "dist" / "index.html").write_text("OLD-DIST", encoding="utf-8")
+    (root / "server").mkdir(parents=True, exist_ok=True)
+    (root / "server" / "old.py").write_text("v=1", encoding="utf-8")
+
+    # Initial ZIP install has no baseline commit
+    zip_bytes = io.BytesIO()
+    with zipfile.ZipFile(zip_bytes, "w") as zf:
+        zf.writestr("thule-xero-frost-AgentDeck-2222222/pyproject.toml", '[project]\nname = "agentdeck"\nversion = "0.2.0"\n')
+        zf.writestr("thule-xero-frost-AgentDeck-2222222/server/old.py", "v=2")
+        zf.writestr("thule-xero-frost-AgentDeck-2222222/data/agentdeck.db", "OVERWRITE-ATTEMPT")
+        zf.writestr("thule-xero-frost-AgentDeck-2222222/rooms/general/keep.txt", "OVERWRITE-ROOM")
+        zf.writestr("thule-xero-frost-AgentDeck-2222222/.venv/Scripts/python.exe", "OVERWRITE-VENV")
+        zf.writestr("thule-xero-frost-AgentDeck-2222222/.env", "OVERWRITE-ENV")
+        zf.writestr("thule-xero-frost-AgentDeck-2222222/web/dist/index.html", "OVERWRITE-DIST")
+    archive = zip_bytes.getvalue()
+
+    commit_payload = json.dumps({
+        "sha": SHA_NEW,
+        "html_url": f"https://github.com/thule-xero-frost/AgentDeck/commit/{SHA_NEW}",
+        "commit": {"message": "feat: auto updater\n\ndetails", "committer": {"date": "2026-12-29T08:00:00Z"}},
+    }).encode("utf-8")
+
+    class _FakeOpener:
+        def open(self, req, timeout=8):
+            if "/commits/" in req.full_url:
+                return _FakeResponse(commit_payload, {"ETag": '"etag-1"'})
+            if "/zipball/" in req.full_url:
+                return _FakeResponse(archive)
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr(update_service, "_build_github_opener", lambda: _FakeOpener())
+
+    checked = update_service.check_for_updates(force=True)
+    assert checked["install_mode"] == "zip"
+    assert checked["current_commit"] is None
+    assert checked["update_available"] is True
+    assert checked["needs_baseline"] is True
+
+    result = update_service.start_update(auto_restart=False, background=False)
+    assert result["state"] == "restart_required"
+    assert result["current_version"] == "0.2.0"
+    assert result["current_commit"] == SHA_NEW
+    assert result["update_available"] is False
+    assert result["needs_baseline"] is False
+
+    # Verify code updated while ALL protected files kept byte-for-byte
+    assert (root / "server" / "old.py").read_text(encoding="utf-8") == "v=2"
+    assert (root / "data" / "agentdeck.db").read_bytes() == b"KEEP-LOCAL-DB"
+    assert (root / "data" / "settings.json").read_text(encoding="utf-8") == '{"theme":"glass"}'
+    assert (root / "rooms" / "general" / "keep.txt").read_text(encoding="utf-8") == "USER-ROOM-FILE"
+    assert (root / ".venv" / "Scripts" / "python.exe").read_bytes() == b"KEEP-VENV"
+    assert (root / ".env").read_text(encoding="utf-8") == "SECRET=1"
+    assert (root / "web" / "dist" / "index.html").read_text(encoding="utf-8") == "OLD-DIST"
+
+    # Subsequent check against same SHA reports up_to_date
+    rechecked = update_service.check_for_updates(force=True)
+    assert rechecked["state"] == "up_to_date"
+    assert rechecked["update_available"] is False
+
+
+def test_etag_304_rate_limit_and_offline_degradation(monkeypatch):
+    seen_headers: list[dict[str, str]] = []
+    commit_payload = json.dumps({
+        "sha": SHA_NEW,
+        "html_url": f"https://github.com/thule-xero-frost/AgentDeck/commit/{SHA_NEW}",
+        "commit": {"message": "release notes", "committer": {"date": "2026-12-29T08:00:00Z"}},
+    }).encode("utf-8")
+
+    mode = ["ok"]
+
+    class _FakeOpener:
+        def open(self, req, timeout=8):
+            seen_headers.append(dict(req.header_items()))
+            if mode[0] == "ok":
+                return _FakeResponse(commit_payload, {"ETag": '"v1"'})
+            if mode[0] == "304":
+                raise urllib.error.HTTPError(req.full_url, 304, "Not Modified", EmailMessage(), None)
+            if mode[0] == "429":
+                hdrs = EmailMessage()
+                hdrs["Retry-After"] = "120"
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", hdrs, None)
+            raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(update_service, "_build_github_opener", lambda: _FakeOpener())
+
+    first = update_service.check_for_updates(force=True)
+    assert first["latest_commit"] == SHA_NEW
+
+    # Second check sends If-None-Match and survives 304 without losing cached SHA
+    mode[0] = "304"
+    second = update_service.check_for_updates(force=True)
+    assert any(h.get("If-none-match") == '"v1"' for h in seen_headers)
+    assert second["latest_commit"] == SHA_NEW
+    assert second["error"] is None
+
+    # Offline returns structured status without raising
+    mode[0] = "offline"
+    off = update_service.check_for_updates(force=True)
+    assert off["state"] == "offline"
+    assert off["error"]
+
+    # Rate limit returns retry_after and caches backoff (no extra HTTP call while backed off)
+    mode[0] = "429"
+    calls_before = len(seen_headers)
+    rl = update_service.check_for_updates(force=True)
+    assert rl["state"] == "rate_limited"
+    assert rl["retry_after"] == 120
+    assert len(seen_headers) == calls_before + 1
+    rl2 = update_service.check_for_updates(force=True)
+    assert rl2["state"] == "rate_limited"
+    assert len(seen_headers) == calls_before + 1
+
+
+def test_git_dirty_worktree_refusal_and_web_dist_rollback(isolate_update_state, monkeypatch):
+    root = isolate_update_state
+    (root / ".git").mkdir()
+    monkeypatch.setattr(update_service, "find_git_exe", lambda: "C:/fake/git.exe")
+
+    calls: list[list[str]] = []
+
+    def _fake_run(argv, *, cwd, timeout=45.0):
+        calls.append(list(argv))
+        if argv[1:3] == ["rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(argv, 0, SHA_OLD + "\n", "")
+        if argv[1:3] == ["rev-parse", "--abbrev-ref"]:
+            return subprocess.CompletedProcess(argv, 0, "main\n", "")
+        if argv[1] == "status":
+            return subprocess.CompletedProcess(argv, 0, " M server/app.py\n?? data/agentdeck.db\n", "")
+        raise AssertionError(f"Should not execute git pull on dirty tree: {argv}")
+
+    monkeypatch.setattr(update_service, "_run_subprocess", _fake_run)
+    update_service._save_persisted_state({"latest_commit": SHA_NEW})
+
+    res = update_service.start_update(auto_restart=False, background=False)
+    assert res["state"] == "error"
+    assert res["error"] == "dirty_worktree"
+    assert res["dirty_files"] == ["server/app.py"]
+    assert not any("pull" in cmd for cmd in calls)
+
+    # Now test web/dist backup + rollback when npm run build wipes dist and fails
+    (root / "web" / "dist").mkdir(parents=True, exist_ok=True)
+    (root / "web" / "node_modules").mkdir(parents=True, exist_ok=True)
+    (root / "web" / "package.json").write_text('{"name":"w"}', encoding="utf-8")
+    (root / "web" / "dist" / "index.html").write_text("KEEP-WORKING-UI", encoding="utf-8")
+    monkeypatch.setattr(update_service, "find_npm_cmd", lambda: ["C:/fake/node.exe", "C:/fake/npm-cli.js"])
+
+    def _failing_build(argv, *, cwd, timeout=45.0):
+        # Simulate Vite emptying web/dist before failing
+        (root / "web" / "dist" / "index.html").unlink()
+        return subprocess.CompletedProcess(argv, 1, "", "tsc error")
+
+    monkeypatch.setattr(update_service, "_run_subprocess", _failing_build)
+    ok, msg = update_service._rebuild_web_dist(root, None)
+    assert ok is False
+    assert "restored previous web/dist" in msg
+    assert (root / "web" / "dist" / "index.html").read_text(encoding="utf-8") == "KEEP-WORKING-UI"
+
+
+def test_pythonw_none_stdio_and_single_flight_lock(isolate_update_state, monkeypatch):
+    # Verify _run_subprocess always uses DEVNULL + CREATE_NO_WINDOW even with None stdio handles
+    captured_kwargs = {}
+
+    def _fake_subproc_run(argv, **kwargs):
+        captured_kwargs.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    monkeypatch.setattr(subprocess, "run", _fake_subproc_run)
+    monkeypatch.setattr(sys, "stdin", None)
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    update_service._run_subprocess(["git.exe", "--version"], cwd=isolate_update_state)
+    assert captured_kwargs["stdin"] is subprocess.DEVNULL
+    assert captured_kwargs["stdout"] is subprocess.PIPE
+    assert captured_kwargs["stderr"] is subprocess.PIPE
+    if sys.platform == "win32":
+        assert captured_kwargs["creationflags"] == subprocess.CREATE_NO_WINDOW
+
+    # Verify single-flight lock rejects concurrent updates
+    assert update_service._update_lock.acquire(blocking=False)
+    try:
+        with pytest.raises(update_service.UpdateConflictError):
+            update_service.start_update(auto_restart=False, background=False)
+    finally:
+        update_service._update_lock.release()
+
+
+def test_update_http_endpoints_security_and_no_cache(isolate_update_state, monkeypatch, tmp_path):
+    web_dist = tmp_path / "web_dist"
+    web_dist.mkdir()
+    (web_dist / "index.html").write_text("<html>v1</html>", encoding="utf-8")
+    monkeypatch.setattr(config, "WEB_DIST_DIR", web_dist)
+    monkeypatch.setattr(quota_service, "get_codex_quota", Mock(return_value={}))
+    monkeypatch.setattr(quota_service, "get_agy_quota", Mock(return_value={}))
+
+    app = create_app()
+    with TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+        # index.html has Cache-Control: no-cache
+        home = client.get("/")
+        assert home.status_code == 200
+        assert home.headers.get("cache-control") == "no-cache"
+
+        # /api/health returns version, boot_id, run_mode
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        hdata = health.json()
+        assert hdata["ok"] is True
+        assert hdata["boot_id"] == update_service.get_boot_id()
+        assert hdata["version"] == "0.1.0"
+
+        # /api/update/status returns 200 with zero Set-Cookie
+        st = client.get("/api/update/status")
+        assert st.status_code == 200
+        assert "set-cookie" not in st.headers
+
+        # Offline check still returns HTTP 200 structured status (never 5xx/4xx)
+        monkeypatch.setattr(
+            update_service,
+            "_build_github_opener",
+            lambda: Mock(open=Mock(side_effect=urllib.error.URLError("offline"))),
+        )
+        chk = client.post("/api/update/check", json={"force": True})
+        assert chk.status_code == 200
+        assert chk.json()["state"] == "offline"
+        assert "set-cookie" not in chk.headers
+
+        # Concurrent apply returns 409
+        assert update_service._update_lock.acquire(blocking=False)
+        try:
+            conflict = client.post("/api/update/apply", json={"auto_restart": False})
+            assert conflict.status_code == 409
+        finally:
+            update_service._update_lock.release()
+
+        # Cross-origin and cross-site requests blocked with 403
+        for bad_headers in (
+            {"Origin": "https://evil.example"},
+            {"Origin": "null"},
+            {"Origin": "http://localhost:9999"},
+            {"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"},
+        ):
+            for path in ("/api/update/check", "/api/update/apply", "/api/update/restart"):
+                resp = client.post(path, headers=bad_headers)
+                assert resp.status_code == 403, (path, bad_headers, resp.status_code)
+                assert "set-cookie" not in resp.headers
+
+    # Non-loopback peer blocked with 403
+    with TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}, client=("10.0.0.5", 1234)) as remote:
+        for path in ("/api/update/check", "/api/update/apply", "/api/update/restart"):
+            resp = remote.post(path)
+            assert resp.status_code == 403
+            assert "set-cookie" not in resp.headers
+
+    # Restart endpoint invokes registered handler cleanly
+    restarted = []
+    update_service.register_restart_handler("tray", lambda: restarted.append(True))
+    with TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+        rr = client.post("/api/update/restart")
+        assert rr.status_code == 200
+        assert rr.json()["restarting"] is True
+        assert rr.json()["run_mode"] == "tray"
+    deadline = time.monotonic() + 2.0
+    while not restarted and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert restarted == [True]

@@ -52,7 +52,7 @@ def _api(
         raise RuntimeError(f"API {method} {path} failed ({exc.code}): {body}") from exc
 
 
-def _wait_health(base: str, timeout: float = 15.0) -> None:
+def _wait_health(base: str, timeout: float = 45.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -391,6 +391,21 @@ def main() -> int:
         env["AGENTDECK_DATA_DIR"] = str(tmp_path / "data")
         env["AGENTDECK_DB_PATH"] = str(tmp_path / "data" / "agentdeck.db")
         env["AGENTDECK_ROOMS_DIR"] = str(tmp_path / "rooms")
+        env["AGENTDECK_DISABLE_AUTO_UPDATE_CHECK"] = "1"
+        env["AGENTDECK_AGY_BIN"] = ""
+        (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "data" / "update-state.json").write_text(
+            json.dumps({
+                "latest_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                "latest_message": "feat: built-in check for updates & one-click updater",
+                "published_at": "2026-12-29T08:30:00Z",
+                "release_url": "https://github.com/thule-xero-frost/AgentDeck/commit/abcdef1234567890abcdef1234567890abcdef12",
+                "checked_at": "2026-12-29T08:35:00Z",
+                "checked_ts": time.time(),
+                "rate_limit_until": 0,
+            }),
+            encoding="utf-8",
+        )
 
         proc = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "server.app:app", "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
@@ -524,6 +539,16 @@ def main() -> int:
                 out7 = PREVIEW_DIR / "08_desktop_doctor_glass.png"
                 page.screenshot(path=str(out7))
                 captured.append(out7.name)
+
+                # 08b: Settings -> Updates Tab (Glass theme, update available state)
+                page.locator("dialog.modal[open] .segmented button", has_text="更新").click()
+                page.wait_for_selector("dialog.modal[open] .update-panel", timeout=8000)
+                page.wait_for_timeout(300)
+                _assert_no_overflow(page, "08b_desktop_updates_glass")
+                out7b = PREVIEW_DIR / "08b_desktop_updates_glass.png"
+                page.screenshot(path=str(out7b))
+                captured.append(out7b.name)
+
                 page.locator("dialog.modal[open] .panel-header button").last.click()
                 page.wait_for_selector("dialog.modal[open]", state="detached", timeout=5000)
                 page.wait_for_timeout(200)
@@ -549,13 +574,22 @@ def main() -> int:
                 mpage.screenshot(path=str(out8))
                 captured.append(out8.name)
 
-                # 10: Open Mobile Sidebar Drawer
+                # 10: Open Mobile Sidebar Drawer (shows sidebar Update badge)
                 mpage.locator("button.mobile[aria-controls='sidebar']").click()
                 mpage.wait_for_timeout(350)
                 _assert_no_overflow(mpage, "10_mobile_sidebar_drawer")
                 out9 = PREVIEW_DIR / "10_mobile_sidebar_drawer.png"
                 mpage.screenshot(path=str(out9))
                 captured.append(out9.name)
+
+                # 11: Mobile Settings -> Updates Tab (opens directly on Updates when update available)
+                mpage.locator("aside.sidebar footer button.settings-btn").click()
+                mpage.wait_for_selector("dialog.modal[open] .update-panel", timeout=8000)
+                mpage.wait_for_timeout(350)
+                _assert_no_overflow(mpage, "11_mobile_updates")
+                out10 = PREVIEW_DIR / "11_mobile_updates.png"
+                mpage.screenshot(path=str(out10))
+                captured.append(out10.name)
 
                 mctx.close()
                 browser.close()

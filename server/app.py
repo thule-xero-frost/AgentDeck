@@ -16,7 +16,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from . import config, db
 from .events import broker
 from .routers import agents, alarms, alerts, auth, board, messages, rooms, system, tasks, workflows
-from .services import auth_service, message_service
+from .services import auth_service, message_service, update_service
 from .services.alarm_service import AlarmScheduler
 from .services.codex_queue import Wakeups
 
@@ -95,12 +95,17 @@ class WebApp(StaticFiles):
     async def get_response(self, path: str, scope: Scope):
         if _api(scope["path"]):
             raise HTTPException(404)
+        is_html = path in ("", ".", "index.html")
         try:
-            return await super().get_response(path, scope)
+            response = await super().get_response(path, scope)
         except HTTPException as exc:
             if exc.status_code != 404:
                 raise
-            return await super().get_response("index.html", scope)
+            is_html = True
+            response = await super().get_response("index.html", scope)
+        if is_html:
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 @asynccontextmanager
@@ -114,8 +119,10 @@ async def lifespan(app: FastAPI):
     app.state.alarms = AlarmScheduler()
     try:
         await app.state.alarms.start()
+        update_service.start_background_checker()
         yield
     finally:
+        update_service.stop_background_checker()
         await app.state.alarms.close()
         broker.begin_shutdown()
         message_service.wakeups = previous

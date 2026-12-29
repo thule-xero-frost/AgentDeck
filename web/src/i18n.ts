@@ -15,6 +15,7 @@ const labels = {
   alarms: ['提醒', 'Alarms'],
   alerts: ['通知', 'Alerts'],
   settings: ['设置', 'Settings'],
+  updates: ['更新', 'Updates'],
   files: ['文件', 'Files'],
   preview: ['预览', 'Preview'],
   reveal: ['在文件资源管理器中显示', 'Show in Explorer'],

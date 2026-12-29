@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -15,14 +16,55 @@ from cli.client import Client, ClientError, DEFAULT_PORT, FIELD_TYPES, OPERATION
 
 
 def cmd_serve(args):
-    import uvicorn
+    from server.services import update_service
 
-    uvicorn.run(
-        "server.app:app",
-        host=args.host,
-        port=args.port,
-        timeout_graceful_shutdown=2,
-    )
+    if getattr(args, "worker", False):
+        import uvicorn
+
+        restart_requested = [False]
+        cfg = uvicorn.Config(
+            "server.app:app",
+            host=args.host,
+            port=args.port,
+            timeout_graceful_shutdown=2,
+        )
+        server = uvicorn.Server(cfg)
+
+        def _request_restart() -> None:
+            restart_requested[0] = True
+            server.should_exit = True
+
+        update_service.register_restart_handler("serve", _request_restart)
+        try:
+            server.run()
+        finally:
+            update_service.register_restart_handler("external", None)
+        return update_service.RESTART_EXIT_CODE if restart_requested[0] else 0
+
+    worker_cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "serve",
+        "--worker",
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+    ]
+    while True:
+        proc = subprocess.Popen(worker_cmd)
+        try:
+            code = proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            try:
+                proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            return 130
+        if code != update_service.RESTART_EXIT_CODE:
+            return code
+        time.sleep(0.3)
 
 
 def cmd_tray(args):
@@ -32,7 +74,25 @@ def cmd_tray(args):
         host=args.host,
         port=args.port,
         open_on_start=not getattr(args, "no_open", False),
+        wait_pid=getattr(args, "wait_pid", None),
     )
+
+
+def cmd_update(client, args):
+    from server.services import update_service
+
+    apply_mode = bool(getattr(args, "apply", False))
+    force = bool(getattr(args, "force", False))
+    auto_restart = not bool(getattr(args, "no_restart", False))
+    if apply_mode:
+        try:
+            return client.request("POST", "/update/apply", {"auto_restart": auto_restart}, timeout=15)
+        except ClientError:
+            return update_service.start_update(auto_restart=False, background=False)
+    try:
+        return client.request("POST", "/update/check", {"force": force}, timeout=15)
+    except ClientError:
+        return update_service.check_for_updates(force=force)
 
 
 def cmd_install(args):
@@ -106,10 +166,18 @@ def parser():
         sub = command(name, "Start the local server" + (" with a tray icon" if name == "tray" else ""))
         sub.add_argument("--port", type=int, default=DEFAULT_PORT)
         sub.add_argument("--host", default="127.0.0.1", choices=("127.0.0.1", "localhost"))
+        if name == "serve":
+            sub.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
         if name == "tray":
             sub.add_argument("--no-open", action="store_true", help="Do not open the UI window automatically on start")
+            sub.add_argument("--wait-pid", type=int, default=None, help=argparse.SUPPRESS)
     command("mcp", "Run the MCP server over stdio")
     command("doctor", "Run local diagnostics")
+    sub = command("update", "Check for or install AgentDeck updates")
+    sub.add_argument("--check", action="store_true", help="Check for updates (default)")
+    sub.add_argument("--apply", action="store_true", help="Download/apply updates and rebuild Web UI")
+    sub.add_argument("--force", action="store_true", help="Bypass check cache")
+    sub.add_argument("--no-restart", action="store_true", help="Do not restart server automatically after apply")
     sub = command("install-hooks", "Manage a local lifecycle hook")
     sub.add_argument("target", choices=("antigravity", "claude"))
     sub.add_argument("--action", choices=("install", "uninstall", "status"), default="install")
@@ -177,6 +245,8 @@ def run(client, args):
     room = getattr(args, "room", client.room)
     if name == "install-hooks":
         return cmd_install(args)
+    if name == "update":
+        return cmd_update(client, args)
     if name == "doctor":
         return client.request("GET", "/doctor")
     if name == "quota":

@@ -343,6 +343,7 @@ class SettingsUpdate(Payload):
     preferred_ide: Name | None = None
     toast_enabled: bool | None = None
     human_mention_alerts_enabled: bool | None = None
+    auto_check_updates: bool | None = None
 
 
 class Settings(SettingsUpdate):
@@ -354,3 +355,65 @@ class Settings(SettingsUpdate):
     preferred_ide: str
     toast_enabled: bool
     human_mention_alerts_enabled: bool
+    auto_check_updates: bool
+
+
+UpdateState = Literal[
+    "idle",
+    "checking",
+    "up_to_date",
+    "available",
+    "offline",
+    "rate_limited",
+    "updating",
+    "restart_required",
+    "restarting",
+    "error",
+]
+UpdateInstallMode = Literal["git", "zip"]
+
+
+class UpdateCheckRequest(Payload):
+    force: bool = False
+
+
+class UpdateApplyRequest(Payload):
+    auto_restart: bool = True
+
+
+class UpdateStatus(Payload):
+    state: UpdateState
+    repo: str
+    branch: str
+    install_mode: UpdateInstallMode
+    current_version: str
+    current_commit: str | None = None
+    current_commit_short: str | None = None
+    latest_commit: str | None = None
+    latest_commit_short: str | None = None
+    latest_message: str | None = None
+    published_at: str | None = None
+    release_url: str | None = None
+    update_available: bool = False
+    needs_baseline: bool = False
+    can_self_update: bool = True
+    can_restart: bool = False
+    run_mode: str = "external"
+    git_available: bool = False
+    npm_available: bool = False
+    checked_at: str | None = None
+    retry_after: int | None = None
+    step: str | None = None
+    progress: int = Field(default=0, ge=0, le=100)
+    logs: list[str] = Field(default_factory=list)
+    error: str | None = None
+    dirty_files: list[str] = Field(default_factory=list)
+    auto_check_updates: bool = True
+
+
+class UpdateRestartResponse(Payload):
+    ok: bool
+    restarting: bool
+    boot_id: str
+    run_mode: str
+    message: str | None = None

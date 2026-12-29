@@ -2,7 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { api, ApiError, connectEvents } from './api.ts'
 import { commands, filterMentions, insertMention, mentionAt, parseSlash } from './composerHelpers.ts'
 import { detectLanguage, t, type Language } from './i18n.ts'
-import type { AuthProof, FileItem, Health, Member, Message, Room, ServerEvent, Settings, SettingsUpdate } from './types.ts'
+import type {
+  AuthProof, FileItem, Health, Member, Message, Room, ServerEvent, Settings, SettingsUpdate, UpdateStatus,
+} from './types.ts'
 import { AuthModal, Modal, PasswordPromptModal, useAuth, type Auth } from './components/AuthModal.tsx'
 import { BoardBar, PanelStatus, useRoomList } from './components/BoardBar.tsx'
 import { MessageItem, type PreviewFile } from './components/MessageItem.tsx'
@@ -274,6 +276,10 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
   const [drawer, setDrawer] = useState<Drawer>()
   const [menu, setMenu] = useState(false)
   const [dialog, setDialog] = useState<Dialog>()
+  const [settingsTab, setSettingsTab] = useState(0)
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null)
+  const [awaitingRestart, setAwaitingRestart] = useState(false)
+  const initialBootId = useRef(health.boot_id)
   const [prompt, setPrompt] = useState(false)
   const [toast, setToast] = useState('')
   const [revision, setRevision] = useState(0)
@@ -306,8 +312,9 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
   const [boardOpen, setBoardOpen] = useState(!mobile.current.matches)
   const modalProps = { language, onClose: () => setDialog(undefined) }
 
-  function open(name: Dialog) {
+  function open(name: Dialog, tab = 0) {
     setMenu(false)
+    if (name === 'settings') setSettingsTab(tab)
     setDialog(name)
   }
   function changeView(next: View) {
@@ -366,6 +373,23 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
     const id = window.setInterval(() => { if (!document.hidden) void members.reload() }, 30000)
     return () => window.clearInterval(id)
   }, [members.reload])
+  useEffect(() => {
+    let active = true
+    api.updateStatus().then(data => { if (active) setUpdateStatus(data) }).catch(() => {})
+    return () => { active = false }
+  }, [])
+  useEffect(() => {
+    if (!awaitingRestart) return
+    setToast(zh ? '正在重启 AgentDeck 服务，完成后自动刷新页面…' : 'Restarting AgentDeck… page will reload automatically.')
+    const id = window.setInterval(() => {
+      api.health().then(next => {
+        if (next.boot_id && initialBootId.current && next.boot_id !== initialBootId.current) {
+          window.location.reload()
+        }
+      }).catch(() => {})
+    }, 900)
+    return () => window.clearInterval(id)
+  }, [awaitingRestart, zh])
 
   const reconnecting = useLive(event => {
     switch (event.type) {
@@ -391,11 +415,21 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
         onSettings(event.settings)
         auth.sync()
         break
+      case 'update_status':
+        setUpdateStatus(event.status)
+        if (event.status.state === 'restarting') setAwaitingRestart(true)
+        break
     }
   }, () => {
+    api.health().then(next => {
+      if (next.boot_id && initialBootId.current && next.boot_id !== initialBootId.current) {
+        window.location.reload()
+      }
+    }).catch(() => {})
     setRevision(value => value + 1)
     auth.sync()
     api.settings().then(onSettings).catch(fail)
+    api.updateStatus().then(setUpdateStatus).catch(() => {})
   })
   const saveSettings = async (patch: SettingsUpdate) => onSettings(await api.updateSettings(patch))
   const preview: PreviewFile = (path, line, endLine) => {
@@ -557,7 +591,10 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
             {zh ? 'English' : '中文'}
           </button>
         </div>
-        <button onClick={() => open('settings')}>{t(language, 'settings')} & Doctor</button>
+        <button className="settings-btn" onClick={() => open('settings', updateStatus?.update_available ? 3 : 0)}>
+          <span>{t(language, 'settings')} & Doctor</span>
+          {updateStatus?.update_available && <span className="update-badge">{zh ? '有更新' : 'Update'}</span>}
+        </button>
       </footer>
     </aside>
 
@@ -694,7 +731,15 @@ function Workspace({ room, rooms, health, auth, language, settings, onSettings, 
       {drawer?.mode === 'file' && <PreviewDrawer {...drawer} language={language} onClose={closePreview} />}
     </div>
     {dialog === 'auth' && <AuthModal {...modalProps} auth={auth} />}
-    {dialog === 'settings' && <SettingsDoctorModal {...modalProps} settings={settings} onSave={saveSettings} />}
+    {dialog === 'settings' && <SettingsDoctorModal
+      {...modalProps}
+      settings={settings}
+      onSave={saveSettings}
+      initialTab={settingsTab}
+      updateStatus={updateStatus}
+      onUpdateStatus={setUpdateStatus}
+      onRestarting={() => setAwaitingRestart(true)}
+    />}
     {dialog === 'search' && <SearchModal {...modalProps} room={room} onPreview={preview}
       onJump={(slug, seq) => go({ slug, seq })} />}
     {dialog === 'invite' && <InviteAgentModal {...modalProps} room={slug} humanHandle={health.human_handle} />}

@@ -49,6 +49,36 @@ def test_run_tray_reuses_already_running_server(monkeypatch):
     assert opened == [(42917, True)]
 
 
+def test_tray_cold_restart_command_wait_pid_and_cli_update_parser(monkeypatch):
+    cmd = tray.build_tray_restart_command("127.0.0.1", 42918, wait_pid=9876, open_on_start=False)
+    assert cmd[0] == sys.executable
+    assert cmd[2:] == ["tray", "--host", "127.0.0.1", "--port", "42918", "--no-open", "--wait-pid", "9876"]
+
+    events: list[str] = []
+    monkeypatch.setattr(tray, "wait_for_pid_exit", lambda pid, timeout=20.0: events.append(f"wait:{pid}") or True)
+    monkeypatch.setattr(tray, "is_server_alive", lambda host, port, timeout=1.5: events.append("alive") or True)
+    monkeypatch.setattr(tray, "open_web_ui", lambda port, app_mode=True: events.append("open") or True)
+    tray.run_tray(host="127.0.0.1", port=42917, open_on_start=False, wait_pid=9876)
+    assert events[0] == "wait:9876"
+    assert "alive" in events[1:]
+
+    parsed_tray = chatroom.parser().parse_args(["tray", "--no-open", "--wait-pid", "4321"])
+    assert parsed_tray.wait_pid == 4321
+    parsed_serve = chatroom.parser().parse_args(["serve", "--worker", "--port", "42918"])
+    assert parsed_serve.worker is True
+    assert parsed_serve.port == 42918
+    parsed_upd = chatroom.parser().parse_args(["update", "--apply", "--no-restart"])
+    assert parsed_upd.command == "update"
+    assert parsed_upd.apply is True
+    assert parsed_upd.no_restart is True
+    # Ensure app self-update/restart are never exposed as MCP agent operations
+    assert not any(
+        op in ("update", "check_update", "apply_update", "restart", "restart_server")
+        or op.startswith(("update_", "restart_"))
+        for op in client.OPERATIONS
+    )
+
+
 def test_windows_cmd_and_ps1_shims_help():
     if sys.platform != "win32":
         return

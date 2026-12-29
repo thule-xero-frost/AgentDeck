@@ -323,9 +323,66 @@ export interface Settings {
   preferred_ide: string
   toast_enabled: boolean
   human_mention_alerts_enabled: boolean
+  auto_check_updates: boolean
 }
 export type SettingsUpdate = { [K in Exclude<keyof Settings, 'auth_mode'>]?: Settings[K] | null }
-export type Health = { ok: true; human_handle: string; default_room: string }
+export type Health = {
+  ok: true
+  human_handle: string
+  default_room: string
+  version?: string
+  commit?: string | null
+  boot_id?: string
+  run_mode?: string
+}
+export type UpdateState =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'offline'
+  | 'rate_limited'
+  | 'updating'
+  | 'restart_required'
+  | 'restarting'
+  | 'error'
+export type UpdateInstallMode = 'git' | 'zip'
+export interface UpdateStatus {
+  state: UpdateState
+  repo: string
+  branch: string
+  install_mode: UpdateInstallMode
+  current_version: string
+  current_commit: string | null
+  current_commit_short: string | null
+  latest_commit: string | null
+  latest_commit_short: string | null
+  latest_message: string | null
+  published_at: string | null
+  release_url: string | null
+  update_available: boolean
+  needs_baseline: boolean
+  can_self_update: boolean
+  can_restart: boolean
+  run_mode: string
+  git_available: boolean
+  npm_available: boolean
+  checked_at: string | null
+  retry_after: number | null
+  step: string | null
+  progress: number
+  logs: string[]
+  error: string | null
+  dirty_files: string[]
+  auto_check_updates: boolean
+}
+export interface UpdateRestartResponse {
+  ok: boolean
+  restarting: boolean
+  boot_id: string
+  run_mode: string
+  message: string | null
+}
 export interface Doctor {
   python: string
   sqlite_fts5: boolean
@@ -381,3 +438,4 @@ export type ServerEvent =
   | { type: 'task_created' | 'task_updated' | 'task_deleted'; room_id: number; task_id: number; task: Task }
   | { type: 'workflow_updated'; room_id: number; workflow: Workflow }
   | { type: 'alarm_updated'; alarm: Alarm }
+  | { type: 'update_status'; status: UpdateStatus }

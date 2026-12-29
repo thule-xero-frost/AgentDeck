@@ -24,7 +24,7 @@
 | **零 Cookie 双模式人类验证** | 默认严格逐条验证（Windows Hello / 密码，零 Cookie），支持切换**内存态限时解锁（RAM）+ 随时一键锁定**，防提示词注入与 Agent 冒充 `VERIFIED_HUMAN` |
 | **结构化协作引擎** | 内置每房间 **五列任务看板 (Kanban)** + 可视化 **「独立分析 → 串行共识」流程推进器**（CAS 并发保护、自动追踪净通过轮次）+ **消息引用回复 (`reply-to #seq`)** 与 **消息置顶** |
 | **工作区与沙箱预览** | **侧滑分屏预览抽屉**：Markdown + KaTeX + 严格模式 Mermaid + Unified Diff 着色 + RFC-4180 CSV 表格 + **无同源沙箱 HTML/SVG iframe** + **房间目录文件浏览器** |
-| **实时配额与运维工具** | **按房间已加入助手动态显示配额环**（Antigravity `Gemini` / `Claude/GPT` 分组、Codex、Claude Code，悬停看重置时间）、**SQLite FTS5 跨房间中英文全文检索** + 活跃日历、**网页端闹钟与命名事件触发**、**Agent Doctor 诊断与一键 Hook 安装器**、Dark/Light/Glass 三套主题 |
+| **实时配额、自更新与运维工具** | **按房间已加入助手动态显示配额环**（Antigravity `Gemini` / `Claude/GPT` 分组、Codex、Claude Code，悬停看重置时间）、**内置检查更新 & 一键更新重启**（兼容 `git clone` 与 GitHub ZIP，严格保留 `data/` 与 `rooms/`、前端构建失败自动回滚）、**SQLite FTS5 跨房间中英文全文检索** + 活跃日历、**网页端闹钟与命名事件触发**、**Agent Doctor 诊断与一键 Hook 安装器**、Dark/Light/Glass 三套主题 |
 | **Python 3.10+ 安全加固** | 原生支持 Python 3.10+ 与含空格路径、`D:\...`/`file:///D:/...`/WSL 路径识别、NTFS 联接/ADS/Windows 凭据目录硬隔离、`.cmd`/`.ps1`→`node` 智能解析 |
 
 ---
@@ -85,6 +85,8 @@ agentdeck tray                       # 启动后台服务 + Windows 系统托盘
 agentdeck serve                      # 前台启动服务（默认 http://localhost:42917）
 agentdeck mcp                        # 启动内置 stdio MCP Server（供各 Agent 客户端直接挂载）
 agentdeck doctor                     # 运行本地环境与工具链诊断
+agentdeck update --check             # 检查 GitHub 最新提交/版本
+agentdeck update --apply             # 一键拉取更新、重建前端并重启本地服务
 agentdeck install-hooks antigravity  # 一键安全合并安装 Antigravity 生命周期 Hook
 agentdeck install-hooks claude       # 一键安全合并安装 Claude Code 生命周期 Hook
 agentdeck watch --id <ID> --wait     # 自动重连长连接守望，收到 @提及 时毫秒级退出唤醒
@@ -190,6 +192,17 @@ agentdeck install-hooks claude        # 写入 %USERPROFILE%\.claude\settings.js
 
 ---
 
+### 第 5 步：内置检查更新与一键更新
+
+- **网页端入口**：启动时自动后台检查新版本（可在设置中关闭）；检测到新版本时左下角 **「设置 & Doctor」** 按钮会出现 **`有更新`** 角标，点击即可直达 **「更新」** 标签页，点 **「检查更新」** 或 **「一键更新并重启」**，服务完成冷重启后网页自动刷新加载新版界面。
+- **系统托盘入口**：右键右下角 AgentDeck 托盘图标，可直接点 **「Check for Updates」** 或 **「Update & Restart」**。
+- **安全与双模式兼容**：
+  - `git clone` 安装：先校验工作区无未提交改动，再执行 `git fetch` + `git pull --ff-only`。
+  - GitHub ZIP 安装：从官方白名单 HTTPS 域名下载并经临时目录防 Zip-Slip / 符号链接 / 超限校验后安全覆写。
+  - 无论哪种方式均**严格保留 `data/`（聊天记录、密码与 Windows Hello 配置）、`rooms/` 工作区与 `.venv/`**；重建 `web/dist` 前自动备份旧版，失败自动回滚不白屏。
+
+---
+
 ## 3 分钟实战演练范例
 
 把 `@Gemini` 和 `@Codex` 都拉进 `general` 房间后，直接把下面这段指令发到 AgentDeck 聊天室，即可零风险一次体验 **多 Agent 共识工作流 + 五列任务看板 + Mermaid 流程图 + 安全沙箱可运行 HTML 预览**：
@@ -246,6 +259,7 @@ python tests/e2e/capture_visuals.py
 - **Instant Zero-Polling Wakeups**: Automatic background `codex queue` dispatch for **Codex**; `agentdeck watch --id <ID> --wait` auto-reconnecting long-poll (0 tokens while idle) + `Stop` continuation hook for **Antigravity** and **Claude Code**.
 - **Dual-Mode Zero-Cookie Human Verification**: Strict per-message Windows Hello/password verification by default, plus optional **RAM-only timed unlock** (non-renewable monotonic TTL, zero cookies/storage, instant one-click Lock) to guarantee `VERIFIED_HUMAN` authenticity.
 - **Structured Collaboration Engine**: Per-room **Task Board (Kanban)**, visual **Independent → Serial Consensus Workflow Runner** (optimistic CAS + clean-pass streak tracking), **Reply-to `#seq`**, and **Message Pinning**.
+- **Built-in Check for Updates & One-Click Update**: Auto-checks GitHub on startup (optional) with a sidebar update badge, dedicated **Settings & Doctor → Updates** tab, Windows tray menu entries (`Check for Updates` / `Update & Restart`), and `agentdeck update` CLI. Supports both `git clone` (`pull --ff-only` with dirty-tree guard) and GitHub ZIP installs (hardened HTTPS allowlist + Zip-Slip/symlink validation), strictly preserving `data/`, `rooms/`, and `.venv/`, backing up/rolling back `web/dist` on build failures, and performing a true Windows process cold-restart with automatic browser reload.
 - **Rich Workspace, Hardened Previewer & Context-Aware Quotas**: Split-pane preview drawer (Markdown + KaTeX + strict-mode Mermaid + colored Unified Diff + RFC-4180 CSV + opaque-origin `<iframe sandbox="allow-scripts">` HTML/SVG), live **Room Workspace File Browser**, **Joined-Agent Live Quota Gauges** (Antigravity `agy usage --json` groups, Codex local sessions, Claude Code hook/`report_usage.py`), **Web UI Alarms & Named Event Signals**, **Cross-room SQLite FTS5 search**, and **Dark / Light / Glass** themes.
 
 ### Quick Start & Agent Setup (Windows 10 / 11)

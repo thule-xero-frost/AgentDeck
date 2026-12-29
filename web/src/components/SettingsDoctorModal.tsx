@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api.ts'
 import { t, type Language } from '../i18n.ts'
-import type { Doctor, HookStatus, McpConfig, Settings, SettingsUpdate } from '../types.ts'
+import type { Doctor, HookStatus, McpConfig, Settings, SettingsUpdate, UpdateStatus } from '../types.ts'
 import { Modal, type ModalProps } from './AuthModal.tsx'
 import { CopyButton } from './InviteAgentModal.tsx'
 import { PanelStatus } from './BoardBar.tsx'
+import { UpdatePanel } from './UpdatePanel.tsx'
 
 function Diagnostics({ language }: { language: Language }) {
   const zh = language === 'zh'
@@ -88,19 +89,37 @@ function Config({ language }: { language: Language }) {
   </>
 }
 
-export function SettingsDoctorModal({ language, onClose, settings, onSave }: ModalProps & {
-  settings: Settings; onSave: (patch: SettingsUpdate) => Promise<void>
+export function SettingsDoctorModal({
+  language,
+  onClose,
+  settings,
+  onSave,
+  initialTab = 0,
+  updateStatus,
+  onUpdateStatus,
+  onRestarting,
+}: ModalProps & {
+  settings: Settings
+  onSave: (patch: SettingsUpdate) => Promise<void>
+  initialTab?: number
+  updateStatus: UpdateStatus | null
+  onUpdateStatus: (status: UpdateStatus) => void
+  onRestarting: () => void
 }) {
   const zh = language === 'zh'
-  const [tab, setTab] = useState(0)
+  const [tab, setTab] = useState(initialTab)
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
   const [permission, setPermission] = useState(() => globalThis.Notification?.permission)
   const zones = ['local', 'UTC', settings.default_timezone, ...(Intl.supportedValuesOf?.('timeZone') ?? [])]
+  const tabs = [zh ? '常规' : 'General', 'Agent Doctor', 'MCP', t(language, 'updates')]
   return <Modal wide {...{ language, onClose, busy }} title={t(language, 'settings') + ' & Doctor'}>
     <div className="segmented">
-      {[zh ? '常规' : 'General', 'Agent Doctor', 'MCP'].map((label, i) =>
-        <button key={i} aria-pressed={tab === i} disabled={busy} onClick={() => setTab(i)}>{label}</button>)}
+      {tabs.map((label, i) =>
+        <button key={i} aria-pressed={tab === i} disabled={busy} onClick={() => setTab(i)}>
+          {label}
+          {i === 3 && updateStatus?.update_available && <span className="update-dot" aria-hidden="true" />}
+        </button>)}
     </div>
     {tab === 0 && <form className="stack" onSubmit={async e => {
       e.preventDefault()
@@ -144,5 +163,13 @@ export function SettingsDoctorModal({ language, onClose, settings, onSave }: Mod
     </form>}
     {tab === 1 && <Diagnostics language={language} />}
     {tab === 2 && <Config language={language} />}
+    {tab === 3 && <UpdatePanel
+      language={language}
+      settings={settings}
+      status={updateStatus}
+      onStatus={onUpdateStatus}
+      onSaveSettings={onSave}
+      onRestarting={onRestarting}
+    />}
   </Modal>
 }

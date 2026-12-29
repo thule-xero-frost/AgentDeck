@@ -18,7 +18,7 @@ from hooks.claude import install_hooks as claude_hooks
 
 from .. import config, db, schemas
 from ..events import broker
-from ..services import quota_service, win_native
+from ..services import quota_service, update_service, win_native
 from . import get_room
 
 router = APIRouter(prefix="/api", tags=["system"])
@@ -33,8 +33,16 @@ TEXT_EXTENSIONS = frozenset(
 
 @router.get("/health")
 def health():
-    return {"ok": True, "human_handle": config.HUMAN_HANDLE,
-            "default_room": config.DEFAULT_ROOM_SLUG}
+    status = update_service.get_status()
+    return {
+        "ok": True,
+        "human_handle": config.HUMAN_HANDLE,
+        "default_room": config.DEFAULT_ROOM_SLUG,
+        "version": status["current_version"],
+        "commit": status["current_commit_short"],
+        "boot_id": update_service.get_boot_id(),
+        "run_mode": update_service.get_run_mode(),
+    }
 
 
 @router.get("/events")
@@ -234,6 +242,49 @@ def change_hooks(body: HookChange, request: Request):
     except (ValueError, OSError, RuntimeError) as exc:
         raise HTTPException(400, "Cannot update hook configuration") from exc
     return {"ok": True, "target": body.target, "action": body.action, **result}
+
+
+def _require_local_origin(request: Request) -> None:
+    client_ip = (request.client.host if request.client else "") or ""
+    if client_ip not in ("127.0.0.1", "::1", "testclient"):
+        raise HTTPException(403, "Local client required")
+    origin = request.headers.get("origin")
+    if origin is not None and origin != str(request.base_url).rstrip("/"):
+        raise HTTPException(403, "Same-origin request required")
+
+
+@router.get("/update/status", response_model=schemas.UpdateStatus)
+def update_status():
+    return update_service.get_status()
+
+
+@router.post("/update/check", response_model=schemas.UpdateStatus)
+async def update_check(
+    request: Request,
+    body: schemas.UpdateCheckRequest | None = None,
+):
+    _require_local_origin(request)
+    force = bool(body.force) if body is not None else False
+    return await asyncio.to_thread(update_service.check_for_updates, force=force)
+
+
+@router.post("/update/apply", response_model=schemas.UpdateStatus)
+def update_apply(
+    request: Request,
+    body: schemas.UpdateApplyRequest | None = None,
+):
+    _require_local_origin(request)
+    auto_restart = bool(body.auto_restart) if body is not None else True
+    try:
+        return update_service.start_update(auto_restart=auto_restart, background=True)
+    except update_service.UpdateConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/update/restart", response_model=schemas.UpdateRestartResponse)
+def update_restart(request: Request):
+    _require_local_origin(request)
+    return update_service.trigger_restart()
 
 
 @router.get("/mcp/config")

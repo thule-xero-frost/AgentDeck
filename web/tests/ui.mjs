@@ -60,12 +60,13 @@ test('lock, password change and strict mode discard the grant immediately', () =
 })
 
 test('auth code keeps the grant in a React ref and avoids persistent browser storage', async () => {
-  const files = ['App.tsx', 'components/AuthModal.tsx', 'composerHelpers.ts', 'api.ts', 'webauthn.ts']
+  const files = ['App.tsx', 'components/AuthModal.tsx', 'components/UpdatePanel.tsx', 'composerHelpers.ts', 'api.ts', 'webauthn.ts']
   const sources = await Promise.all(files.map(source))
   for (const text of sources) assert.doesNotMatch(text, /\b(cookie|cookieStore|localStorage|sessionStorage|indexedDB)\b/i)
   assert.match(sources[1], /useRef<Unlock>\(null\)/)
-  assert.match(sources[3], /credentials: 'omit'/)
-  assert.match(sources[3], /headers\.set\('X-Human-Unlock-Token', token\)/)
+  assert.match(sources[2], /https:\\\/\\\/github\\\.com\\\//)
+  assert.match(sources[4], /credentials: 'omit'/)
+  assert.match(sources[4], /headers\.set\('X-Human-Unlock-Token', token\)/)
 })
 
 test('every PreviewDrawer iframe is restricted to sandboxed scripts and an opaque origin', async () => {

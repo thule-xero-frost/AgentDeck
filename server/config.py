@@ -11,6 +11,25 @@ import threading
 import time
 from pathlib import Path
 
+def _app_version(project_root: Path) -> str:
+    """Read static [project].version from pyproject.toml using Python 3.10 stdlib."""
+    try:
+        in_project = False
+        with (project_root / "pyproject.toml").open(encoding="utf-8") as stream:
+            for line in stream:
+                stripped = line.partition("#")[0].strip()
+                if stripped.startswith("["):
+                    in_project = stripped == "[project]"
+                    continue
+                if in_project:
+                    match = re.fullmatch(r"""version\s*=\s*(['"])([^'"]+)\1""", stripped)
+                    if match:
+                        return match[2]
+    except (OSError, UnicodeError):
+        pass
+    return "0.1.0"
+
+
 def _default_db_path(data_dir: Path) -> Path:
     preferred = data_dir / "agentdeck.db"
     legacy = data_dir / "crosstalk.db"
@@ -18,6 +37,7 @@ def _default_db_path(data_dir: Path) -> Path:
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+APP_VERSION = _app_version(PROJECT_ROOT)
 DATA_DIR = Path(
     os.environ.get("AGENTDECK_DATA_DIR")
     or os.environ.get("CROSSTALK_DATA_DIR")
@@ -29,6 +49,7 @@ DB_PATH = Path(
     or _default_db_path(DATA_DIR)
 )
 SETTINGS_PATH = DATA_DIR / "settings.json"
+UPDATE_STATE_PATH = DATA_DIR / "update-state.json"
 ROOMS_DIR = Path(
     os.environ.get("AGENTDECK_ROOMS_DIR")
     or os.environ.get("CROSSTALK_ROOMS_DIR")
@@ -46,6 +67,7 @@ DEFAULT_SETTINGS = {
     "preferred_ide": "auto",
     "toast_enabled": True,
     "human_mention_alerts_enabled": True,
+    "auto_check_updates": True,
 }
 _settings_lock = threading.RLock()
 
