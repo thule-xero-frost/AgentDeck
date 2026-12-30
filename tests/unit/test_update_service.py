@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import time
@@ -444,6 +445,173 @@ def test_web_dist_rollback_after_install_or_build(isolate_update_state, monkeypa
     assert expected in msg
     assert index.read_bytes() == b"working"
     assert asset.read_bytes() == b"original"
+
+
+@pytest.fixture
+def legacy_web(isolate_update_state):
+    web = isolate_update_state / "web"
+    (web / "src" / "components").mkdir(parents=True)
+    (web / "public" / "icons").mkdir(parents=True)
+    (web / "dist").mkdir()
+    (web / "node_modules").mkdir()
+    (web / "package.json").write_bytes(b"{}")
+    (web / "src/components/App.tsx").write_bytes(b"new UI")
+    index = web / "dist/index.html"
+    index.write_bytes(b"old UI")
+    os.utime(index, (1000000000, 1000000000))
+    return web
+
+
+def test_web_dist_missing_package_or_index(isolate_update_state):
+    root = isolate_update_state
+    assert not update_service.is_web_dist_stale(root)
+    assert update_service.compute_web_source_hash(root) is None
+    (root / "web").mkdir()
+    (root / "web/package.json").write_bytes(b"{}")
+    update_service._save_persisted_state({
+        "web_dist_source_hash": update_service.compute_web_source_hash(root),
+    })
+    assert update_service.is_web_dist_stale(root)
+
+
+@pytest.mark.parametrize("source", [
+    "package.json", "index.html", "vite.config.ts", "tsconfig.json",
+    "src/components/App.tsx", "public/icons/logo.svg",
+])
+def test_legacy_web_dist_uses_latest_source_mtime(legacy_web, source):
+    web = legacy_web
+    index = web / "dist/index.html"
+    (web / source).touch()
+    for path in (web / "package.json", web / "src/components/App.tsx", web / source):
+        os.utime(path, (1000000000, 1000000000))
+    os.utime(index, (1000000010, 1000000010))
+    (web / "dist/generated.js").touch()
+    (web / "node_modules/dependency.js").touch()
+    assert not update_service.is_web_dist_stale(web.parent)
+    os.utime(web / source, (1000000020, 1000000020))
+    assert update_service.is_web_dist_stale(web.parent)
+
+
+def test_web_dist_hash_takes_precedence_over_mtime(legacy_web):
+    root = legacy_web.parent
+    source = legacy_web / "src/components/App.tsx"
+    digest = update_service.compute_web_source_hash(root)
+    assert digest and len(digest) == 64
+    update_service._save_persisted_state({"web_dist_source_hash": digest})
+    source.touch()
+    assert not update_service.is_web_dist_stale(root)
+    source.write_bytes(b"changed")
+    (legacy_web / "dist/index.html").touch()
+    assert update_service.is_web_dist_stale(root)
+    source.write_bytes(b"new UI")
+    source.rename(source.with_name("Renamed.tsx"))
+    assert update_service.is_web_dist_stale(root)
+
+
+def test_ensure_fresh_web_dist_reloads_once(legacy_web, monkeypatch):
+    root = legacy_web.parent
+    old_id = update_service.get_boot_id()
+    monkeypatch.setattr(update_service, "BOOT_ID", old_id)
+    monkeypatch.setattr(update_service, "find_npm_cmd", lambda: ["npm"])
+    events = []
+
+    def capture(event, *, room_id):
+        assert event["type"] == "update_status" and room_id is None
+        events.append((event["status"], update_service.get_boot_id()))
+
+    def build(argv, *, cwd, timeout):
+        assert update_service._update_lock.locked()
+        assert argv == ["npm", "run", "build"] and cwd == legacy_web
+        (cwd / "dist/index.html").write_bytes(b"rebuilt")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(update_service.broker, "publish_sse", capture)
+    monkeypatch.setattr(update_service, "_run_subprocess", build)
+    result = update_service.ensure_fresh_web_dist(reload_pause_sec=0)
+    assert result["state"] == "up_to_date" and result["error"] is None
+    assert result["step"] is None and result["progress"] == 0
+    assert not update_service._update_lock.locked()
+    assert (legacy_web / "dist/index.html").read_bytes() == b"rebuilt"
+    saved = update_service._load_persisted_state()
+    assert saved["web_dist_source_hash"] == update_service.compute_web_source_hash(root)
+    first, initial_id = events[0]
+    assert (first["state"], first["step"], first["progress"]) == ("updating", "web_build", 70)
+    assert first["logs"] and initial_id == old_id
+    restart, new_id = events[-2]
+    assert (restart["state"], restart["step"], restart["progress"]) == ("restarting", "restarting", 100)
+    assert new_id == update_service.get_boot_id() != old_id
+    assert events[-1] == (result, new_id)
+    count = len(events)
+    assert update_service.ensure_fresh_web_dist(reload_pause_sec=0) is None
+    assert len(events) == count
+
+
+@pytest.mark.parametrize("had_dist", [True, False])
+def test_ensure_fresh_web_dist_rolls_back_on_failure(legacy_web, monkeypatch, had_dist):
+    index = legacy_web / "dist/index.html"
+    if not had_dist:
+        index.unlink()
+        index.parent.rmdir()
+    old_id = update_service.get_boot_id()
+    update_service._save_persisted_state({"web_dist_source_hash": "previous"})
+    monkeypatch.setattr(update_service, "find_npm_cmd", lambda: ["npm"])
+
+    def fail_build(argv, *, cwd, timeout):
+        index.parent.mkdir(exist_ok=True)
+        index.write_bytes(b"partial")
+        return subprocess.CompletedProcess(argv, 1, "", "build failed")
+
+    monkeypatch.setattr(update_service, "_run_subprocess", fail_build)
+    result = update_service.ensure_fresh_web_dist(reload_pause_sec=0)
+    assert result["state"] == "error" and result["step"] == "web_build"
+    assert "build failed" in result["error"]
+    if had_dist:
+        assert index.read_bytes() == b"old UI"
+    else:
+        assert not index.exists()
+    assert update_service._load_persisted_state()["web_dist_source_hash"] == "previous"
+    assert update_service.get_boot_id() == old_id
+    assert not update_service._update_lock.locked()
+
+
+def test_ensure_fresh_web_dist_skips_missing_npm_and_busy_lock(legacy_web, monkeypatch):
+    rebuild = Mock()
+    monkeypatch.setattr(update_service, "_rebuild_web_dist", rebuild)
+    assert update_service.ensure_fresh_web_dist() is None
+    monkeypatch.setattr(update_service, "find_npm_cmd", lambda: ["npm"])
+    with update_service._update_lock:
+        assert update_service.ensure_fresh_web_dist() is None
+    rebuild.assert_not_called()
+    assert not update_service._status_cache
+
+
+@pytest.mark.parametrize("guard", [
+    "PYTEST_CURRENT_TEST", "AGENTDECK_DISABLE_AUTO_UPDATE_CHECK", "AGENTDECK_DISABLE_AUTO_WEB_REBUILD",
+])
+def test_auto_web_rebuild_guards(monkeypatch, guard):
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("AGENTDECK_DISABLE_AUTO_UPDATE_CHECK")
+    monkeypatch.delenv("AGENTDECK_DISABLE_AUTO_WEB_REBUILD", raising=False)
+    monkeypatch.setenv(guard, "1")
+    thread = Mock()
+    monkeypatch.setattr(update_service.threading, "Thread", thread)
+    update_service.start_auto_web_rebuild()
+    thread.assert_not_called()
+
+
+def test_web_app_serves_dist_created_after_startup(isolate_update_state, monkeypatch):
+    dist = isolate_update_state / "web/dist"
+    monkeypatch.setattr(config, "WEB_DIST_DIR", dist)
+    with TestClient(create_app(), base_url=ORIGIN) as client:
+        for response in (client.get("/"), client.post("/demo")):
+            assert response.status_code == 404 and response.text == "Not Found"
+        dist.mkdir(parents=True)
+        assert client.get("/rooms/demo").status_code == 404
+        (dist / "index.html").write_bytes(b"new UI")
+        for path in ("/", "/rooms/demo"):
+            response = client.get(path)
+            assert response.status_code == 200 and response.text == "new UI"
+            assert response.headers["cache-control"] == "no-store"
 
 
 def test_pythonw_none_stdio_and_single_flight_lock(isolate_update_state, monkeypatch):

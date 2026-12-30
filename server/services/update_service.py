@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -86,7 +86,15 @@ _checker_thread: threading.Thread | None = None
 
 
 def get_boot_id() -> str:
-    return BOOT_ID
+    with _state_lock:
+        return BOOT_ID
+
+
+def rotate_boot_id() -> str:
+    global BOOT_ID
+    with _state_lock:
+        BOOT_ID = secrets.token_hex(12)
+        return BOOT_ID
 
 
 def get_run_mode() -> str:
@@ -838,6 +846,51 @@ def _file_sha256(path: Path) -> str | None:
     return digest.hexdigest()
 
 
+def _iter_web_source_files(project_root: Path) -> Iterator[Path]:
+    web = project_root / "web"
+    names = ("package.json", "package-lock.json", "index.html", "vite.config.ts", "tsconfig.json")
+    paths = [web / name for name in names]
+    for directory in (web / "src", web / "public"):
+        paths.extend(directory.rglob("*"))
+    for path in sorted(paths, key=lambda p: p.relative_to(project_root).as_posix()):
+        if not path.is_symlink() and path.is_file():
+            yield path
+
+
+def compute_web_source_hash(project_root: Path) -> str | None:
+    """Fingerprint the build inputs independently of the install path and timestamps."""
+    digest = hashlib.sha256()
+    try:
+        if not (project_root / "web" / "package.json").is_file():
+            return None
+        for path in _iter_web_source_files(project_root):
+            digest.update(path.relative_to(project_root).as_posix().encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(path.stat().st_size.to_bytes(8, "big"))
+            with path.open("rb") as stream:
+                while chunk := stream.read(65536):
+                    digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def is_web_dist_stale(project_root: Path) -> bool:
+    web = project_root / "web"
+    if not (web / "package.json").is_file():
+        return False
+    index = web / "dist" / "index.html"
+    if not index.is_file():
+        return True
+    saved_hash = _load_persisted_state().get("web_dist_source_hash")
+    if saved_hash:
+        return saved_hash != compute_web_source_hash(project_root)
+
+    # Older installations have no fingerprint until their first successful rebuild.
+    index_mtime = index.stat().st_mtime
+    return any(path.stat().st_mtime > index_mtime for path in _iter_web_source_files(project_root))
+
+
 def _rebuild_web_dist(project_root: Path, lock_before: str | None) -> tuple[bool, str]:
     """Rebuild web/dist with automatic backup and rollback on failure."""
     web_dir = project_root / "web"
@@ -846,8 +899,9 @@ def _rebuild_web_dist(project_root: Path, lock_before: str | None) -> tuple[bool
 
     npm_cmd = find_npm_cmd()
     dist_dir = web_dir / "dist"
+    index = dist_dir / "index.html"
     if not npm_cmd:
-        if (dist_dir / "index.html").is_file():
+        if index.is_file():
             return True, "npm not found; kept existing web/dist."
         return False, "npm not found and web/dist is missing."
 
@@ -858,7 +912,11 @@ def _rebuild_web_dist(project_root: Path, lock_before: str | None) -> tuple[bool
             shutil.copytree(dist_dir, backup_dir)
 
         def _restore_dist() -> None:
-            if not had_dist or not backup_dir.is_dir():
+            if not had_dist:
+                # A failed first build must not expose a partial UI through the live mount.
+                index.unlink(missing_ok=True)
+                return
+            if not backup_dir.is_dir():
                 return
             if dist_dir.exists():
                 shutil.rmtree(dist_dir, ignore_errors=True)
@@ -866,7 +924,6 @@ def _rebuild_web_dist(project_root: Path, lock_before: str | None) -> tuple[bool
 
         lock_after = _file_sha256(web_dir / "package-lock.json")
         node_modules = web_dir / "node_modules"
-        index = dist_dir / "index.html"
         need_install = not node_modules.is_dir() or (
             lock_before is not None and lock_after != lock_before
         )
@@ -891,10 +948,44 @@ def _rebuild_web_dist(project_root: Path, lock_before: str | None) -> tuple[bool
                 raise RuntimeError(f"npm run build failed: {tail or res.returncode}")
             if not index.is_file():
                 raise RuntimeError("npm run build exited successfully but web/dist/index.html was not produced")
+            source_hash = compute_web_source_hash(project_root)
+            if source_hash is not None:
+                _save_persisted_state({"web_dist_source_hash": source_hash})
             return True, "Web UI rebuilt successfully."
         except Exception as exc:
             _restore_dist()
-            return False, f"Web UI build error (restored previous web/dist): {exc}"
+            rollback = " (restored previous web/dist)" if had_dist else ""
+            return False, f"Web UI build error{rollback}: {exc}"
+
+
+def ensure_fresh_web_dist(*, reload_pause_sec: float = 1.5) -> dict[str, Any] | None:
+    """Repair a stale bundle and signal open tabs to reload without restarting the server."""
+    root = _project_root()
+    if not is_web_dist_stale(root) or not find_npm_cmd():
+        return None
+    if not _update_lock.acquire(blocking=False):
+        return None
+    try:
+        _update_cache({
+            "state": "updating",
+            "step": "web_build",
+            "progress": 70,
+            "logs": ["Web UI is missing or outdated. Rebuilding on startup..."],
+            "error": None,
+        })
+        ok, web_msg = _rebuild_web_dist(root, None)
+        if not ok:
+            return _update_cache({"state": "error", "step": "web_build", "error": web_msg})
+
+        rotate_boot_id()
+        _update_cache({"state": "restarting", "step": "restarting", "progress": 100})
+        if reload_pause_sec > 0:
+            _checker_stop.wait(reload_pause_sec)
+        return _update_cache({"state": "up_to_date", "step": None, "progress": 0, "error": None})
+    except Exception as exc:
+        return _update_cache({"state": "error", "step": "web_build", "error": str(exc)[:300]})
+    finally:
+        _update_lock.release()
 
 
 def _execute_update(auto_restart: bool) -> dict[str, Any]:
@@ -1050,7 +1141,7 @@ def trigger_restart(*, delay_sec: float = 0.35) -> dict[str, Any]:
         return {
             "ok": False,
             "restarting": False,
-            "boot_id": BOOT_ID,
+            "boot_id": get_boot_id(),
             "run_mode": mode,
             "message": "Server is running under an external runner; please restart it manually.",
         }
@@ -1075,10 +1166,26 @@ def trigger_restart(*, delay_sec: float = 0.35) -> dict[str, Any]:
     return {
         "ok": True,
         "restarting": True,
-        "boot_id": BOOT_ID,
+        "boot_id": get_boot_id(),
         "run_mode": mode,
         "message": "Restart scheduled.",
     }
+
+
+def start_auto_web_rebuild() -> None:
+    """Check the Web UI once per startup, off the ASGI event loop."""
+    if (
+        "PYTEST_CURRENT_TEST" in os.environ
+        or os.environ.get("AGENTDECK_DISABLE_AUTO_WEB_REBUILD") == "1"
+        or os.environ.get("AGENTDECK_DISABLE_AUTO_UPDATE_CHECK") == "1"
+    ):
+        return
+
+    def _run() -> None:
+        if not _checker_stop.is_set():
+            ensure_fresh_web_dist()
+
+    threading.Thread(target=_run, name="agentdeck-web-rebuild", daemon=True).start()
 
 
 def start_background_checker() -> None:

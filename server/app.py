@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from starlette.datastructures import Headers, MutableHeaders, URL
@@ -92,6 +93,12 @@ class LocalHost:
 
 
 class WebApp(StaticFiles):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and not (Path(self.directory) / "index.html").is_file():
+            await PlainTextResponse("Not Found", 404)(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
     async def get_response(self, path: str, scope: Scope):
         if _api(scope["path"]):
             raise HTTPException(404)
@@ -120,6 +127,7 @@ async def lifespan(app: FastAPI):
     try:
         await app.state.alarms.start()
         update_service.start_background_checker()
+        update_service.start_auto_web_rebuild()
         yield
     finally:
         update_service.stop_background_checker()
@@ -135,8 +143,9 @@ def create_app() -> FastAPI:
     application.add_middleware(LocalHost)
     for module in (auth, rooms, messages, agents, board, tasks, workflows, alarms, alerts, system):
         application.include_router(module.router)
-    if (config.WEB_DIST_DIR / "index.html").is_file():
-        application.mount("/", WebApp(directory=config.WEB_DIST_DIR, html=True), name="web")
+    application.mount(
+        "/", WebApp(directory=config.WEB_DIST_DIR, html=True, check_dir=False), name="web"
+    )
     return application
 
 
