@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -407,6 +408,47 @@ def _assert_no_overflow(page, label: str) -> None:
             raise AssertionError(f"[{label}] Sensitive auth key persisted in web storage: {key}")
 
 
+def _capture_restarting(page, available: dict, boot_id: str, filename: str) -> str:
+    restarting = {
+        **available,
+        "state": "restarting",
+        "step": "restarting",
+        "progress": 100,
+        "can_restart": True,
+        "update_available": False,
+        "error": None,
+        "logs": ["Update files ready.", "Restart scheduled."],
+    }
+    apply_url = "**/api/update/apply"
+    status_url = "**/api/update/status"
+    page.route(apply_url, lambda route: route.fulfill(json=restarting))
+    page.route(status_url, lambda route: route.fulfill(json=restarting))
+    try:
+        panel = page.locator("dialog.modal[open] .update-panel")
+        panel.get_by_role("button", name=re.compile(r"^一键(更新|同步)并重启$")).click(timeout=5000)
+        # Keep health on the same isolated server and verify both waiting loops run.
+        with page.expect_response("**/api/health", timeout=6000) as health, \
+                page.expect_response(status_url, timeout=6000) as status, \
+                page.expect_response(apply_url, timeout=6000) as apply:
+            panel.get_by_role("button", name="确认更新", exact=True).click(timeout=5000)
+        assert apply.value.request.method == "POST" and apply.value.request.post_data_json["auto_restart"]
+        assert status.value.request.method == "GET"
+        assert health.value.json()["boot_id"] == boot_id
+        panel.locator(".update-progress progress[value='100']").wait_for(state="visible", timeout=5000)
+        panel.get_by_text("无需手动刷新").wait_for(state="visible", timeout=5000)
+        assert panel.locator('[role="alert"]').count() == 0, filename
+        # App's informational restart toast also has the alert role. Let it dismiss naturally.
+        page.locator(".toast", has_text="正在重启 AgentDeck 服务").wait_for(state="detached", timeout=6000)
+        assert page.locator('[role="alert"]').count() == 0, filename
+        panel.locator(".update-logs").wait_for(state="visible", timeout=5000)
+        _assert_no_overflow(page, filename)
+        page.screenshot(path=str(PREVIEW_DIR / filename))
+        return filename
+    finally:
+        page.unroute(apply_url)
+        page.unroute(status_url)
+
+
 def main() -> int:
     from playwright.sync_api import sync_playwright
 
@@ -422,7 +464,10 @@ def main() -> int:
         tmp_path = Path(tmp)
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONPATH"] = str(ROOT)
+        # Isolate Doctor's per-user IDE probes from access-restricted installations.
+        env["LOCALAPPDATA"] = str(tmp_path)
         env["AGENTDECK_DATA_DIR"] = str(tmp_path / "data")
         env["AGENTDECK_DB_PATH"] = str(tmp_path / "data" / "agentdeck.db")
         env["AGENTDECK_ROOMS_DIR"] = str(tmp_path / "rooms")
@@ -453,6 +498,9 @@ def main() -> int:
         try:
             _wait_health(base_ip)
             _seed_demo_data(base_ip, tmp_path / "rooms")
+            boot_id = _api(base_ip, "GET", "/api/health")["boot_id"]
+            # The isolated uvicorn runner has no restart handler. Simulate the launcher's capability.
+            available = {**_api(base_ip, "GET", "/api/update/status"), "can_restart": True}
 
             edge_exe = _find_edge()
             console_errors: list[str] = []
@@ -470,6 +518,7 @@ def main() -> int:
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
                 page.on("response", lambda res: http_errors.append(f"{res.status} {res.url}") if res.status >= 400 else None)
 
+                page.route("**/api/update/status", lambda route: route.fulfill(json=available), times=1)
                 page.goto(base_localhost, wait_until="domcontentloaded")
                 page.wait_for_selector(".message-list .message", timeout=10000)
                 page.wait_for_selector(".sidebar .member", timeout=10000)
@@ -617,6 +666,7 @@ def main() -> int:
                 out7b = PREVIEW_DIR / "08b_desktop_updates_glass.png"
                 page.screenshot(path=str(out7b))
                 captured.append(out7b.name)
+                captured.append(_capture_restarting(page, available, boot_id, "08c_desktop_updates_restarting.png"))
 
                 page.locator("dialog.modal[open] .panel-header button").last.click()
                 page.wait_for_selector("dialog.modal[open]", state="detached", timeout=5000)
@@ -633,6 +683,7 @@ def main() -> int:
                 mpage.on("pageerror", lambda err: page_errors.append(f"[mobile] {err}"))
                 mpage.on("response", lambda res: http_errors.append(f"[mobile] {res.status} {res.url}") if res.status >= 400 else None)
 
+                mpage.route("**/api/update/status", lambda route: route.fulfill(json=available), times=1)
                 mpage.goto(base_localhost, wait_until="domcontentloaded")
                 mpage.wait_for_selector(".message-list .message", timeout=10000)
                 mpage.wait_for_selector(".sidebar .member", state="attached", timeout=10000)
@@ -668,6 +719,7 @@ def main() -> int:
                 out10 = PREVIEW_DIR / "11_mobile_updates.png"
                 mpage.screenshot(path=str(out10))
                 captured.append(out10.name)
+                captured.append(_capture_restarting(mpage, available, boot_id, "11b_mobile_updates_restarting.png"))
                 mpage.locator("dialog.modal[open] .panel-header button").last.click()
                 mpage.wait_for_selector("dialog.modal[open]", state="detached", timeout=5000)
                 mpage.wait_for_timeout(200)

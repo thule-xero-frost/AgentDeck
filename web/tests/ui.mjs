@@ -5,7 +5,7 @@ import {
   activeQuotaProviders, filterMentions, filterQuotaGroups, insertMention, mentionAt, parseSlash, transitionUnlock,
 } from '../src/composerHelpers.ts'
 import {
-  applyAckUpdates, catchUpMessages, createReconnectController, formatWorkflowHash,
+  applyAckUpdates, catchUpMessages, createReconnectController, createUpdatePoller, formatWorkflowHash,
   mergeMessages, parseWorkflowHash, rebaseTaskDraft, resolveRoomFilePath, selectWorkflow,
 } from '../src/liveHelpers.ts'
 
@@ -115,6 +115,102 @@ test('quota panel filters strictly to joined room platforms and matching Antigra
     filterQuotaGroups(groups, [{ platform: 'antigravity', provider: null, model: 'Gemini 4 Neon', handle: 'Gemini' }], true),
     groups,
   )
+})
+
+function updatePollHarness(fetchStatus, active = { state: 'updating', can_restart: true }) {
+  const events = []
+  let pending
+  const poller = createUpdatePoller({
+    fetchStatus,
+    get activeState() { return active.state },
+    get canRestart() { return active.can_restart },
+    onStatus: status => events.push(status),
+    onRestarting: () => events.push('restart'),
+    setTimeoutFn(fn, ms) {
+      assert.equal(ms, 1200)
+      assert.equal(pending, undefined)
+      pending = fn
+      return 0
+    },
+    clearTimeoutFn(id) {
+      assert.equal(id, 0)
+      pending = undefined
+    },
+  })
+  return {
+    events,
+    stop: poller.stop,
+    get scheduled() { return Boolean(pending) },
+    tick() {
+      assert.ok(pending)
+      const run = pending
+      pending = undefined
+      return run()
+    },
+  }
+}
+
+test('update polls wait for each response, forward status and signal restarting once', async () => {
+  const first = Promise.withResolvers()
+  const restarting = { state: 'restarting', progress: 100 }
+  let calls = 0
+  const poll = updatePollHarness(() => ++calls === 1 ? first.promise : Promise.resolve(restarting))
+  const inFlight = poll.tick()
+  assert.equal(calls, 1)
+  assert.equal(poll.scheduled, false)
+  const updating = { state: 'updating', progress: 65 }
+  first.resolve(updating)
+  await inFlight
+  await poll.tick()
+  await poll.tick()
+  assert.deepEqual(poll.events, [updating, restarting, 'restart', restarting])
+  assert.equal(poll.scheduled, true)
+  poll.stop()
+  assert.equal(poll.scheduled, false)
+})
+
+test('update polls silently retry 503 and network failures without assuming a manual restart', async () => {
+  const active = { state: 'updating', can_restart: false }
+  const failures = [Object.assign(new Error('Unavailable'), { status: 503 }), new TypeError('Failed to fetch')]
+  const ready = { state: 'restart_required' }
+  const poll = updatePollHarness(async () => {
+    if (failures.length) throw failures.shift()
+    return ready
+  }, active)
+  await poll.tick()
+  active.state = 'restart_required'
+  active.can_restart = true
+  await poll.tick()
+  assert.deepEqual(poll.events, [])
+  await poll.tick()
+  assert.deepEqual(poll.events, [ready])
+  poll.stop()
+})
+
+test('disconnect during an automatic update starts restart waiting once even if the restart event is missed', async () => {
+  const active = { state: 'updating', can_restart: false }
+  const poll = updatePollHarness(async () => { throw new TypeError('Failed to fetch') }, active)
+  await poll.tick()
+  assert.deepEqual(poll.events, [])
+  active.can_restart = true
+  await poll.tick()
+  await poll.tick()
+  assert.deepEqual(poll.events, ['restart'])
+  poll.stop()
+})
+
+test('stopping update polls ignores late responses and disconnects without rescheduling', async () => {
+  for (const failed of [false, true]) {
+    const request = Promise.withResolvers()
+    const poll = updatePollHarness(() => request.promise)
+    const inFlight = poll.tick()
+    poll.stop()
+    if (failed) request.reject(new TypeError('Failed to fetch'))
+    else request.resolve({ state: 'restarting' })
+    await inFlight
+    assert.deepEqual(poll.events, [])
+    assert.equal(poll.scheduled, false)
+  }
 })
 
 test('reconnect controller runs independent catch-up even if live events arrive immediately on open', async () => {

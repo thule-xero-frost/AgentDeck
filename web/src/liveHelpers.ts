@@ -1,4 +1,4 @@
-import type { Message, MessageAck, Room, ServerEvent, Workflow } from './types.ts'
+import type { Message, MessageAck, Room, ServerEvent, UpdateState, UpdateStatus, Workflow } from './types.ts'
 
 export function resolveRoomFilePath(room: Pick<Room, 'slug' | 'collab_dir'>, rawPath: string): string {
   const trimmed = rawPath.trim()
@@ -117,6 +117,63 @@ export async function catchUpMessages(
     cursor = lastSeq
   }
   return collected
+}
+
+export function createUpdatePoller(options: {
+  fetchStatus: () => Promise<UpdateStatus>
+  onStatus: (status: UpdateStatus) => void
+  onRestarting: () => void
+  readonly activeState: UpdateState | undefined
+  readonly canRestart: boolean
+  intervalMs?: number
+  setTimeoutFn?: (fn: () => void, ms: number) => number
+  clearTimeoutFn?: (id: number) => void
+}) {
+  const setTimer = options.setTimeoutFn ?? ((fn, ms) => window.setTimeout(fn, ms))
+  const clearTimer = options.clearTimeoutFn ?? (id => window.clearTimeout(id))
+  let stopped = false
+  let notified = false
+  let timer: number | undefined
+
+  function notifyRestarting() {
+    if (stopped || notified) return
+    notified = true
+    options.onRestarting()
+  }
+
+  function schedule() {
+    if (!stopped) timer = setTimer(poll, options.intervalMs ?? 1200)
+  }
+
+  async function poll() {
+    timer = undefined
+    if (stopped) return
+    let status: UpdateStatus
+    try {
+      status = await options.fetchStatus()
+    } catch (error) {
+      // The server can shut down before a poll sees the restarting state.
+      const code = (error as { status?: number } | null)?.status
+      if ((!code || code === 408 || code >= 500) && options.activeState === 'updating' && options.canRestart) {
+        notifyRestarting()
+      }
+      schedule()
+      return
+    }
+    if (stopped) return
+    options.onStatus(status)
+    if (status.state === 'restarting') notifyRestarting()
+    schedule()
+  }
+
+  schedule()
+  return {
+    stop() {
+      stopped = true
+      if (timer !== undefined) clearTimer(timer)
+      timer = undefined
+    },
+  }
 }
 
 export interface ReconnectControllerOptions {

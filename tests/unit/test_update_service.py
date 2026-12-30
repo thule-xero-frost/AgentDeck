@@ -269,6 +269,84 @@ def test_etag_304_rate_limit_and_offline_degradation(monkeypatch):
     assert len(seen_headers) == calls_before + 1
 
 
+@pytest.mark.parametrize("name", ["npm", "npx"])
+@pytest.mark.parametrize("base", ["%~dp0", "$PSScriptRoot", "${PSScriptRoot}"])
+def test_resolve_win_cli_skips_npm_prefix(tmp_path, monkeypatch, name, base):
+    node = tmp_path / "node.exe"
+    node.touch()
+    bin_dir = tmp_path / "node_modules/npm/bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "npm-prefix.js").touch()
+    cli = bin_dir / f"{name}-cli.js"
+    cli.touch()
+    if base == "%~dp0":
+        shim = tmp_path / f"{name}.cmd"
+        script = (
+            r'SET "NPM_PREFIX_JS=%~dp0\node_modules\npm\bin\npm-prefix.js"' "\n"
+            rf'SET "{name.upper()}_CLI_JS=%~dp0\node_modules\npm\bin\{cli.name}"'
+        )
+    else:
+        shim = tmp_path / f"{name}.ps1"
+        script = (
+            f'$NPM_PREFIX_JS="{base}/node_modules/npm/bin/npm-prefix.js"\n'
+            f'$NPM_CLI_JS="{base}/node_modules/npm/bin/{cli.name}"'
+        )
+    shim.write_text(script, encoding="utf-8")
+    monkeypatch.setattr(win_native, "_which", {shim.name: str(shim)}.get)
+    assert win_native.resolve_win_cli(name) == [str(node), str(cli)]
+    cli.unlink()
+    assert win_native.resolve_win_cli(name) == []
+
+
+def test_resolve_win_cli_prefers_named_cli_then_first_valid_entry(tmp_path, monkeypatch):
+    shim = tmp_path / "npm.cmd"
+    shim.write_text(
+        '"%~dp0/node_modules/../npm-cli.js"\n'
+        '"%~dp0/node_modules/missing/npm-cli.js"\n'
+        '"%~dp0/node_modules/helper.js"\n'
+        '"%~dp0/node_modules/other.js"\n'
+        '"%~dp0/node_modules/npm-cli.js"',
+        encoding="utf-8",
+    )
+    (tmp_path / "npm-cli.js").touch()
+    modules = tmp_path / "node_modules"
+    modules.mkdir()
+    for filename in ("helper.js", "other.js", "npm-cli.js"):
+        (modules / filename).touch()
+    node = str(tmp_path / "external/node.exe")
+    monkeypatch.setattr(win_native, "_which", {"npm.cmd": str(shim), "node.exe": node}.get)
+    assert win_native.resolve_win_cli("npm") == [node, str(modules / "npm-cli.js")]
+    (modules / "npm-cli.js").unlink()
+    assert win_native.resolve_win_cli("npm") == [node, str(modules / "helper.js")]
+
+
+@pytest.mark.parametrize("override", ["", "npm-prefix.js", "npm.CMD", "npm.ps1"])
+def test_find_npm_cmd_rejects_invalid_override(tmp_path, monkeypatch, override):
+    if override:
+        path = tmp_path / override
+        path.touch()
+        monkeypatch.setenv("AGENTDECK_NPM_BIN", str(path))
+    monkeypatch.setattr(win_native, "resolve_win_cli", lambda name: ["npm.exe"])
+    monkeypatch.setattr(update_service, "_find_node_exe", lambda hint_dir=None: "node.exe")
+    assert update_service.find_npm_cmd() == []
+
+
+@pytest.mark.parametrize("entry", ["npm-prefix.js", "other.js"])
+def test_find_npm_cmd_falls_back_to_node_sibling(tmp_path, monkeypatch, entry):
+    monkeypatch.delenv("AGENTDECK_NPM_BIN")
+    node = tmp_path / "node.exe"
+    node.touch()
+    cli = tmp_path / "node_modules/npm/bin/npm-cli.js"
+    cli.parent.mkdir(parents=True)
+    invalid = cli.with_name(entry)
+    invalid.touch()
+    monkeypatch.setattr(win_native, "resolve_win_cli", lambda name: [str(node), str(invalid)])
+    monkeypatch.setattr(update_service, "_find_node_exe", lambda: str(node))
+    assert update_service.find_npm_cmd() == []
+    cli.touch()
+    assert update_service.find_npm_cmd() == [str(node), str(cli)]
+
+
 def test_git_dirty_worktree_refusal_and_web_dist_rollback(isolate_update_state, monkeypatch):
     root = isolate_update_state
     (root / ".git").mkdir()
@@ -304,14 +382,68 @@ def test_git_dirty_worktree_refusal_and_web_dist_rollback(isolate_update_state, 
 
     def _failing_build(argv, *, cwd, timeout=45.0):
         # Simulate Vite emptying web/dist before failing
-        (root / "web" / "dist" / "index.html").unlink()
+        (root / "web" / "dist" / "index.html").unlink(missing_ok=True)
         return subprocess.CompletedProcess(argv, 1, "", "tsc error")
 
     monkeypatch.setattr(update_service, "_run_subprocess", _failing_build)
     ok, msg = update_service._rebuild_web_dist(root, None)
     assert ok is False
     assert "restored previous web/dist" in msg
+    assert "tsc error" in msg
     assert (root / "web" / "dist" / "index.html").read_text(encoding="utf-8") == "KEEP-WORKING-UI"
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    ("install_noop", "web/node_modules"),
+    ("install_error", "install error"),
+    ("install_timeout", "timed out"),
+    ("build_noop", "web/dist/index.html was not produced"),
+    ("build_timeout", "timed out"),
+    ("build_exception", "unexpected failure"),
+])
+def test_web_dist_rollback_after_install_or_build(isolate_update_state, monkeypatch, failure, expected):
+    root = isolate_update_state
+    web = root / "web"
+    dist = web / "dist"
+    dist.mkdir(parents=True)
+    (web / "package.json").write_text("{}", encoding="utf-8")
+    index = dist / "index.html"
+    index.write_bytes(b"working")
+    asset = dist / "app.js"
+    asset.write_bytes(b"original")
+    monkeypatch.setattr(update_service, "find_npm_cmd", lambda: ["node.exe", "npm-cli.js"])
+
+    def fake_npm(argv, *, cwd, timeout):
+        assert cwd == web
+        if argv[2] == "install":
+            assert index.read_bytes() == b"working"
+            if failure.startswith("install_"):
+                asset.write_bytes(b"partial install")
+                if failure == "install_timeout":
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                if failure == "install_error":
+                    return subprocess.CompletedProcess(argv, 1, "", "install error")
+            else:
+                (web / "node_modules").mkdir()
+        else:
+            assert argv[2:] == ["run", "build"]
+            assert (web / "node_modules").is_dir()
+            assert not index.exists()
+            if failure != "build_noop":
+                index.write_bytes(b"incomplete")
+                asset.unlink()
+                if failure == "build_timeout":
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                raise ValueError("unexpected failure")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(update_service, "_run_subprocess", fake_npm)
+    ok, msg = update_service._rebuild_web_dist(root, None)
+    assert ok is False
+    assert "restored previous web/dist" in msg
+    assert expected in msg
+    assert index.read_bytes() == b"working"
+    assert asset.read_bytes() == b"original"
 
 
 def test_pythonw_none_stdio_and_single_flight_lock(isolate_update_state, monkeypatch):
@@ -342,20 +474,26 @@ def test_pythonw_none_stdio_and_single_flight_lock(isolate_update_state, monkeyp
         update_service._update_lock.release()
 
 
-def test_update_http_endpoints_security_and_no_cache(isolate_update_state, monkeypatch, tmp_path):
+def test_update_http_endpoints_security_and_html_no_store(isolate_update_state, monkeypatch, tmp_path):
     web_dist = tmp_path / "web_dist"
     web_dist.mkdir()
     (web_dist / "index.html").write_text("<html>v1</html>", encoding="utf-8")
+    (web_dist / "app.js").write_text("const version = 1", encoding="utf-8")
     monkeypatch.setattr(config, "WEB_DIST_DIR", web_dist)
     monkeypatch.setattr(quota_service, "get_codex_quota", Mock(return_value={}))
     monkeypatch.setattr(quota_service, "get_agy_quota", Mock(return_value={}))
 
     app = create_app()
     with TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
-        # index.html has Cache-Control: no-cache
-        home = client.get("/")
-        assert home.status_code == 200
-        assert home.headers.get("cache-control") == "no-cache"
+        for path in ("/", "/index.html", "/rooms/demo"):
+            home = client.get(path)
+            assert home.status_code == 200
+            assert home.text == "<html>v1</html>"
+            assert home.headers.get("cache-control") == "no-store"
+        asset = client.get("/app.js")
+        assert asset.status_code == 200
+        assert asset.text == "const version = 1"
+        assert "no-store" not in asset.headers.get("cache-control", "")
 
         # /api/health returns version, boot_id, run_mode
         health = client.get("/api/health")

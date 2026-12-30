@@ -387,8 +387,9 @@ tr:nth-child(even) { background: var(--hover); }
 .update-pill.tone-danger { color: var(--danger); }
 .update-pill.tone-muted { color: var(--muted); }
 .update-meta th { width: 28%; }
+.update-meta code { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
 .update-progress progress { width: 100%; height: 7px; accent-color: var(--accent); }
-.update-logs { max-height: 180px; overflow: auto; margin-top: 8px; font-size: .82rem; }
+.modal pre.code-block.wrap.update-logs, .update-logs { max-height: 140px; overflow: auto; margin-top: 8px; font-size: .82rem; }
 .auth-pill button:first-child { flex: 1; background: var(--selection); color: var(--accent); }
 .workspace-header { border-bottom: 1px solid var(--border); padding: 14px 18px 0; max-height: 45dvh; overflow: auto; scrollbar-width: thin; }
 .room-title { flex: 1 1 130px; gap: 5px; }
@@ -489,7 +490,8 @@ mark { border-radius: 3px; color: var(--on-accent); background: var(--accent); }
   .actions kbd { display: none; }
   .views { margin-top: 6px; gap: 0; }
   .views button { flex: 1 1 auto; min-height: 40px; padding-inline: 3px; }
-  .modal-body { padding: 14px; }
+  .modal { max-height: calc(100dvh - 16px); }
+  .modal-body { padding: 12px 14px 16px; max-height: calc(100dvh - 76px); }
   .modal .segmented button { font-size: .88rem; padding-inline: 6px; }
   .message-meta button { min-height: 32px; }
   .message-list .bubble { max-width: 100%; }
@@ -504,7 +506,10 @@ mark { border-radius: 3px; color: var(--on-accent); background: var(--accent); }
   .message-meta { gap: 5px; }
   .preview-body { padding: 10px; }
   .toolbar button { min-height: 40px; }
+  .update-panel { gap: 9px; }
+  .update-card { padding: 11px; gap: 9px; }
   .update-meta th { width: 38%; }
+  .modal pre.code-block.wrap.update-logs { padding: 8px 10px; }
 }
 @media (prefers-reduced-motion: reduce) {
   button, .workspace, .sidebar { transition: none; }

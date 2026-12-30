@@ -18,7 +18,7 @@ from .. import config
 
 CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 _NPM_ENTRY = re.compile(
-    r"""(?:%~dp0|%dp0%|\$basedir|\$\{basedir\})[\\/]*"""
+    r"""(?:%~dp0|%dp0%|\$(?:basedir|PSScriptRoot)|\$\{(?:basedir|PSScriptRoot)\})[\\/]*"""
     r"""(node_modules[\\/][\w.@/\\ -]+?\.[cm]?js)["']""", re.I
 )
 _IDES = {"code": "Code.exe", "cursor": "Cursor.exe", "antigravity": "Antigravity.exe"}
@@ -77,11 +77,18 @@ def resolve_win_cli(name: str) -> list[str]:
                 exe = parent / _IDES[name]
                 if exe.is_file():
                     return [str(exe)]
-        match = _NPM_ENTRY.search(shim)
-        if not match:
-            continue
-        entry = path.parent / match[1].replace("\\", "/")
-        if ".." in entry.parts or not entry.is_file():
+        entry = None
+        for match in _NPM_ENTRY.finditer(shim):
+            candidate = path.parent / match[1].replace("\\", "/")
+            filename = candidate.name.lower()
+            if ".." in candidate.parts or filename == "npm-prefix.js" or not candidate.is_file():
+                continue
+            if filename == f"{name.lower()}-cli.js":
+                entry = candidate
+                break
+            if entry is None:
+                entry = candidate
+        if entry is None:
             continue
         local_node = path.with_name("node.exe")
         node = str(local_node) if local_node.is_file() else _which("node.exe")

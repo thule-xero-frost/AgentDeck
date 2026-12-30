@@ -104,7 +104,7 @@ class WebApp(StaticFiles):
             is_html = True
             response = await super().get_response("index.html", scope)
         if is_html:
-            response.headers["Cache-Control"] = "no-cache"
+            response.headers["Cache-Control"] = "no-store"
         return response
 
 

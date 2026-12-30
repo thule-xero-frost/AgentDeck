@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, ApiError } from '../api.ts'
 import type { Language } from '../i18n.ts'
+import { createUpdatePoller } from '../liveHelpers.ts'
 import type { Settings, SettingsUpdate, UpdateState, UpdateStatus } from '../types.ts'
 
 function safeGithubUrl(url: string | null | undefined): string | null {
@@ -43,7 +44,7 @@ function stepLabel(step: string | null | undefined, zh: boolean): string {
     case 'git_pull': return zh ? '从 GitHub 拉取最新代码' : 'Pulling latest commits from GitHub'
     case 'downloading': return zh ? '下载并校验 GitHub 更新包' : 'Downloading and verifying GitHub archive'
     case 'web_build': return zh ? '重新构建前端界面 (web/dist)' : 'Rebuilding Web UI bundle'
-    case 'restarting': return zh ? '正在重启本地服务并刷新页面…' : 'Restarting local server and reloading…'
+    case 'restarting': return zh ? '本地服务正在冷重启（约 3–6 秒）' : 'Local server cold restart (about 3–6 seconds)'
     case 'done': return zh ? '文件更新已完成' : 'Update files ready'
     default: return ''
   }
@@ -91,6 +92,39 @@ export function UpdatePanel({
   const [confirmApply, setConfirmApply] = useState(false)
   const [savingPref, setSavingPref] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
+  const status = liveStatus
+  const state = status?.state
+  const canRestart = Boolean(status?.can_restart)
+  const shouldPoll = state === 'updating' || state === 'restarting'
+  const latest = useRef({ onStatus, onRestarting, state, canRestart })
+  const restartNotified = useRef(false)
+
+  useEffect(() => {
+    latest.current = { onStatus, onRestarting, state, canRestart }
+  }, [onStatus, onRestarting, state, canRestart])
+
+  function notifyRestarting() {
+    if (restartNotified.current) return
+    restartNotified.current = true
+    latest.current.onRestarting()
+  }
+
+  useEffect(() => {
+    if (state === 'restarting') notifyRestarting()
+    else if (state !== 'updating') restartNotified.current = false
+  }, [state])
+
+  useEffect(() => {
+    if (!shouldPoll) return
+    const poller = createUpdatePoller({
+      fetchStatus: api.updateStatus,
+      onStatus: next => latest.current.onStatus(next),
+      onRestarting: notifyRestarting,
+      get activeState() { return latest.current.state },
+      get canRestart() { return latest.current.canRestart },
+    })
+    return () => poller.stop()
+  }, [shouldPoll])
 
   useEffect(() => {
     if (liveStatus) return
@@ -99,8 +133,7 @@ export function UpdatePanel({
     return () => { active = false }
   }, [liveStatus, onStatus])
 
-  const status = liveStatus
-  const busy = checking || starting || status?.state === 'updating' || status?.state === 'restarting'
+  const busy = checking || starting || shouldPoll
   const tone = status
     ? status.state === 'up_to_date'
       ? 'ok'
@@ -129,7 +162,7 @@ export function UpdatePanel({
     try {
       const next = await api.applyUpdate(Boolean(status?.can_restart))
       onStatus(next)
-      if (next.state === 'restarting') onRestarting()
+      if (next.state === 'restarting') notifyRestarting()
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
         setNotice(zh ? '已有更新任务正在进行中。' : 'An update is already running.')
@@ -147,7 +180,8 @@ export function UpdatePanel({
     try {
       const res = await api.restartServer()
       if (res.restarting) {
-        onRestarting()
+        if (status) onStatus({ ...status, state: 'restarting', step: 'restarting', progress: 100, error: null })
+        notifyRestarting()
       } else if (res.message) {
         setNotice(res.message)
       }
@@ -261,12 +295,15 @@ export function UpdatePanel({
         </div>
       </div>}
 
-      {(status?.state === 'updating' || status?.state === 'restarting') && <div className="stack update-progress">
+      {shouldPoll && status && <div className="stack update-progress">
         <div className="toolbar">
-          <small role="status">{stepLabel(status.step, zh) || (zh ? '处理中…' : 'Working…')}</small>
+          <small role="status">{stepLabel(state === 'restarting' ? state : status.step, zh) || (zh ? '处理中…' : 'Working…')}</small>
           <small className="metric">{status.progress}%</small>
         </div>
         <progress value={status.progress} max={100} aria-label={zh ? '更新进度' : 'Update progress'} />
+        {state === 'restarting' && <small>
+          {zh ? '服务就绪后页面会自动刷新，无需手动刷新。' : 'This page will reload automatically when the server is ready. No manual refresh needed.'}
+        </small>}
       </div>}
 
       {errText && <div className="stack">
@@ -276,7 +313,7 @@ export function UpdatePanel({
 
       {notice && <p role="alert">{notice}</p>}
 
-      {!!status?.logs.length && <details open={status.state === 'updating' || status.state === 'error'}>
+      {!!status?.logs.length && <details open={status.state === 'updating' || status.state === 'restarting' || status.state === 'error'}>
         <summary>{zh ? '更新日志' : 'Update logs'} ({status.logs.length})</summary>
         <pre className="code-block wrap update-logs">{status.logs.join('\n')}</pre>
       </details>}

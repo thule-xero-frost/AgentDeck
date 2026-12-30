@@ -285,6 +285,8 @@ def find_npm_cmd() -> list[str]:
         if not override:
             return []
         p = Path(override)
+        if p.name.lower() == "npm-prefix.js" or p.suffix.lower() in (".cmd", ".ps1", ".bat"):
+            return []
         if p.is_file():
             if p.suffix.lower() in (".js", ".cjs", ".mjs"):
                 node = _find_node_exe(p.parent)
@@ -293,7 +295,10 @@ def find_npm_cmd() -> list[str]:
         return []
 
     resolved = win_native.resolve_win_cli("npm")
-    if resolved:
+    if len(resolved) == 1 and Path(resolved[0]).suffix.lower() in ("", ".exe"):
+        return resolved
+    if (len(resolved) == 2 and Path(resolved[0]).name.lower() in ("node", "node.exe")
+            and Path(resolved[1]).name.lower() == "npm-cli.js"):
         return resolved
 
     node = _find_node_exe()
@@ -316,7 +321,7 @@ def _find_node_exe(hint_dir: Path | None = None) -> str | None:
             return str(local)
     for name in ("node.exe", "node"):
         found = shutil.which(name)
-        if found and os.path.isabs(found):
+        if found and os.path.isabs(found) and Path(found).name.lower() in ("node", "node.exe"):
             return found
     if sys.platform == "win32":
         for env_key, rel in (
@@ -860,7 +865,9 @@ def _rebuild_web_dist(project_root: Path, lock_before: str | None) -> tuple[bool
             shutil.copytree(backup_dir, dist_dir, dirs_exist_ok=True)
 
         lock_after = _file_sha256(web_dir / "package-lock.json")
-        need_install = not (web_dir / "node_modules").is_dir() or (
+        node_modules = web_dir / "node_modules"
+        index = dist_dir / "index.html"
+        need_install = not node_modules.is_dir() or (
             lock_before is not None and lock_after != lock_before
         )
         try:
@@ -870,18 +877,22 @@ def _rebuild_web_dist(project_root: Path, lock_before: str | None) -> tuple[bool
                     [*npm_cmd, "install", "--no-audit", "--no-fund"], cwd=web_dir, timeout=180.0
                 )
                 if res.returncode != 0:
-                    _restore_dist()
-                    tail = (res.stderr or res.stdout).strip()[-300:]
-                    return False, f"npm install failed: {tail or res.returncode}"
+                    tail = (res.stderr or res.stdout or "").strip()[-300:]
+                    raise RuntimeError(f"npm install failed: {tail or res.returncode}")
+                if not node_modules.is_dir():
+                    raise RuntimeError("npm install exited successfully but web/node_modules is missing")
 
             _append_log("Building Web UI bundle (npm run build)...", step="web_build", progress=80)
+            # An exit-zero no-op must not pass by leaving the previous bundle in place.
+            index.unlink(missing_ok=True)
             res = _run_subprocess([*npm_cmd, "run", "build"], cwd=web_dir, timeout=180.0)
-            if res.returncode != 0 or not (dist_dir / "index.html").is_file():
-                _restore_dist()
-                tail = (res.stderr or res.stdout).strip()[-300:]
-                return False, f"npm run build failed (restored previous web/dist): {tail or res.returncode}"
+            if res.returncode != 0:
+                tail = (res.stderr or res.stdout or "").strip()[-300:]
+                raise RuntimeError(f"npm run build failed: {tail or res.returncode}")
+            if not index.is_file():
+                raise RuntimeError("npm run build exited successfully but web/dist/index.html was not produced")
             return True, "Web UI rebuilt successfully."
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except Exception as exc:
             _restore_dist()
             return False, f"Web UI build error (restored previous web/dist): {exc}"
 
